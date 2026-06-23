@@ -1,0 +1,19 @@
+# Copy to .devloop/config.sh and edit. This file is sourced by `dev-loop run`.
+# Everything here is optional — defaults shown.
+
+# Non-interactive command that implements one task. Must accept the prompt
+# as $1 and edit files in the current directory. Swap this for any tool's
+# headless mode (opencode, aider, etc.) — the loop doesn't care which model
+# wrote the code.
+# AGENT_CMD="claude -p --permission-mode acceptEdits"
+
+# Non-interactive command for the independent reviewer. Keep this a SEPARATE
+# process from AGENT_CMD so it never sees the maker's reasoning — only the
+# diff and the task. Point it at a different model if you want a harder
+# second opinion (e.g. --model opus while the maker uses sonnet).
+# CHECKER_CMD="claude -p"
+
+# Hard stops — required reading before you trust this with a long task.
+# MAX_ITERS=40
+# MAX_MINUTES=120
+# PER_TASK_MAX_RETRIES=4

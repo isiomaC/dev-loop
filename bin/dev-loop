@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# dev-loop — a tool/model-agnostic spec-to-shipped-change loop.
+#
+# Drives an AGENT_CMD to implement one task at a time from .devloop/SPEC.md,
+# gates each attempt against the repo's own tests/build/lint, then sends the
+# diff to a separate CHECKER_CMD process for an independent approve/reject
+# before committing. Never pushes, never merges, never touches main/your
+# starting branch — it works on a new branch and stops for human review.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+TEMPLATES_DIR="$SCRIPT_DIR/../templates"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  dev-loop init [target-dir]     Scaffold .devloop/ into target-dir (default: .)
+  dev-loop run  [target-dir]     Run the maker/checker loop until SPEC.md is
+                                  fully checked off or a hard stop is hit
+  dev-loop status [target-dir]   Show task progress and recent state
+
+Config lives in <target-dir>/.devloop/config.sh (see config.sh.example).
+EOF
+}
+
+cmd_init() {
+  local target="${1:-.}"
+  mkdir -p "$target/.devloop"
+  local f
+  for f in LOOP.md SPEC.md STATE.md gate.sh config.sh.example; do
+    if [ -e "$target/.devloop/$f" ]; then
+      echo "skip (exists): .devloop/$f"
+    else
+      cp "$TEMPLATES_DIR/$f" "$target/.devloop/$f"
+      echo "wrote: .devloop/$f"
+    fi
+  done
+  chmod +x "$target/.devloop/gate.sh"
+  touch "$target/.devloop/.escalated"
+  cat <<EOF
+
+Next steps:
+  1. Edit $target/.devloop/SPEC.md — write the spec and task checklist.
+  2. Check $target/.devloop/gate.sh actually runs your tests/build/lint.
+  3. Optionally copy config.sh.example to config.sh to set AGENT_CMD,
+     CHECKER_CMD, and hard stops.
+  4. cd $target && dev-loop run
+EOF
+}
+
+require_devloop_dir() {
+  local target="$1"
+  if [ ! -d "$target/.devloop" ]; then
+    echo "No .devloop/ found in $target — run 'dev-loop init $target' first." >&2
+    exit 1
+  fi
+}
+
+cmd_status() {
+  local target="${1:-.}"
+  require_devloop_dir "$target"
+  local total done_n esc_n
+  total=$(grep -cE '^- \[[ x]\] ' "$target/.devloop/SPEC.md" || true)
+  done_n=$(grep -cE '^- \[x\] ' "$target/.devloop/SPEC.md" || true)
+  esc_n=$( [ -f "$target/.devloop/.escalated" ] && wc -l < "$target/.devloop/.escalated" | tr -d ' ' || echo 0)
+  echo "Tasks: $done_n/$total done, $esc_n escalated"
+  echo
+  echo "--- recent STATE.md ---"
+  tail -n 40 "$target/.devloop/STATE.md"
+}
+
+first_unchecked_task() {
+  local spec="$1" escalated="$2"
+  local line text
+  while IFS= read -r line; do
+    text="${line#- \[ \] }"
+    if [ -s "$escalated" ] && grep -Fxq "$text" "$escalated"; then
+      continue
+    fi
+    printf '%s\n' "$text"
+    return 0
+  done < <(grep -E '^- \[ \] ' "$spec")
+  return 1
+}
+
+mark_task_done() {
+  local spec="$1" task="$2" tmp
+  tmp=$(mktemp)
+  awk -v t="- [ ] $task" '{ if ($0==t) { sub(/^- \[ \] /,"- [x] "); print } else print }' "$spec" > "$tmp"
+  mv "$tmp" "$spec"
+}
+
+attempts_for_task() {
+  local state="$1" task="$2"
+  grep -Fc "MAKER — task: $task" "$state" 2>/dev/null || true
+}
+
+log_state() {
+  local state="$1" heading="$2" body="$3"
+  {
+    echo
+    echo "## [$(date -u +%Y-%m-%dT%H:%M:%SZ)] $heading"
+    echo '```'
+    printf '%s\n' "$body" | tail -n 150
+    echo '```'
+  } >> "$state"
+}
+
+cmd_run() {
+  local target="${1:-.}"
+  require_devloop_dir "$target"
+  cd "$target"
+
+  local AGENT_CMD="claude -p --permission-mode acceptEdits"
+  local CHECKER_CMD="claude -p"
+  local MAX_ITERS=40
+  local MAX_MINUTES=120
+  local PER_TASK_MAX_RETRIES=4
+  # shellcheck disable=SC1091
+  [ -f .devloop/config.sh ] && source .devloop/config.sh
+
+  local spec=.devloop/SPEC.md
+  local state=.devloop/STATE.md
+  local escalated=.devloop/.escalated
+  touch "$escalated"
+
+  if ! command -v git >/dev/null 2>&1 || ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "dev-loop requires a git repo (so work lands on a reviewable branch)." >&2
+    exit 1
+  fi
+
+  local start_ts branch
+  start_ts=$(date +%s)
+  branch="devloop/$(date +%Y%m%d-%H%M%S)"
+  git checkout -b "$branch"
+  echo "Working on branch: $branch"
+
+  local iter=0
+  while true; do
+    iter=$((iter + 1))
+    local elapsed_min=$(( ($(date +%s) - start_ts) / 60 ))
+
+    if [ "$iter" -gt "$MAX_ITERS" ]; then
+      log_state "$state" "STOP" "Hard stop: exceeded MAX_ITERS=$MAX_ITERS. Review branch $branch by hand."
+      echo "Stopped: hit iteration budget ($MAX_ITERS)."
+      break
+    fi
+    if [ "$elapsed_min" -ge "$MAX_MINUTES" ]; then
+      log_state "$state" "STOP" "Hard stop: exceeded MAX_MINUTES=$MAX_MINUTES. Review branch $branch by hand."
+      echo "Stopped: hit time budget (${MAX_MINUTES}m)."
+      break
+    fi
+
+    local task
+    if ! task=$(first_unchecked_task "$spec" "$escalated"); then
+      log_state "$state" "DONE" "All tasks checked off (or all remaining tasks escalated)."
+      echo "Done: no remaining tasks."
+      break
+    fi
+
+    local attempts
+    attempts=$(attempts_for_task "$state" "$task")
+    if [ "$attempts" -ge "$PER_TASK_MAX_RETRIES" ]; then
+      printf '%s\n' "$task" >> "$escalated"
+      log_state "$state" "ESCALATED" "Task exceeded $PER_TASK_MAX_RETRIES attempts without approval: $task"
+      echo "Escalated (too many retries), stopping for human review: $task"
+      break
+    fi
+
+    echo "[iter $iter] task: $task"
+
+    local maker_prompt maker_output
+    maker_prompt="$(cat .devloop/LOOP.md)
+
+---
+## SPEC.md
+$(cat "$spec")
+
+---
+## Current task (implement only this one)
+$task
+
+---
+## Recent STATE.md history
+$(tail -n 60 "$state")
+"
+    maker_output=$($AGENT_CMD "$maker_prompt" 2>&1) || true
+    log_state "$state" "iter $iter — MAKER — task: $task" "$maker_output"
+
+    if printf '%s' "$maker_output" | head -n1 | grep -qi '^ESCALATE'; then
+      printf '%s\n' "$task" >> "$escalated"
+      log_state "$state" "ESCALATED" "Maker escalated: $(printf '%s' "$maker_output" | head -n1)"
+      echo "Escalated by agent, stopping for human review: $task"
+      break
+    fi
+
+    local gate_output gate_status
+    set +e
+    gate_output=$(bash .devloop/gate.sh 2>&1)
+    gate_status=$?
+    set -e
+    log_state "$state" "iter $iter — GATE (exit $gate_status)" "$gate_output"
+
+    if [ "$gate_status" -ne 0 ]; then
+      echo "  gate failed, retrying task next iteration"
+      continue
+    fi
+
+    local diff_text checker_prompt verdict
+    diff_text=$(git diff)
+    checker_prompt="You are an independent reviewer. You did NOT write this change and
+have no context beyond what's below — judge only on this.
+
+## Task this diff claims to complete
+$task
+
+## Gate result (tests/build/lint already passed)
+$gate_output
+
+## Diff
+$diff_text
+
+Reply with exactly one of these as your first line, then a one-sentence reason:
+VERDICT: APPROVE
+VERDICT: REJECT
+
+Reject if the diff does more or less than the task, leaves the gate passing
+by accident rather than by correctness, or hides a problem the gate can't see."
+    verdict=$($CHECKER_CMD "$checker_prompt" 2>&1) || true
+    log_state "$state" "iter $iter — CHECKER" "$verdict"
+
+    if printf '%s' "$verdict" | grep -qi '^VERDICT: APPROVE'; then
+      mark_task_done "$spec" "$task"
+      git add -A
+      git commit -q -m "devloop: $task"
+      log_state "$state" "iter $iter — COMMITTED" "$task"
+      echo "  approved + committed"
+    else
+      echo "  rejected by checker, retrying task next iteration"
+    fi
+  done
+
+  local total done_n
+  total=$(grep -cE '^- \[[ x]\] ' "$spec" || true)
+  done_n=$(grep -cE '^- \[x\] ' "$spec" || true)
+  echo
+  echo "Run complete on branch $branch: $done_n/$total tasks done."
+  echo "Nothing was pushed or merged. Review the diff and STATE.md, then open a PR by hand."
+}
+
+main() {
+  local sub="${1:-}"
+  shift || true
+  case "$sub" in
+    init) cmd_init "${1:-.}" ;;
+    run) cmd_run "${1:-.}" ;;
+    status) cmd_status "${1:-.}" ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"
