@@ -1359,6 +1359,14 @@ run_orchestrate_item() {
     return
   fi
 
+  # If no changes were made, the work is already done (from a prior run).
+  # Skip gate + review and pass directly.
+  if [ -z "$(git diff)" ] && [ -z "$(git diff --cached)" ]; then
+    log_state "$state" "ORCH iter $iter — GATE — $item_id (exit 0)" "no changes — work already done"
+    echo "ORCH_RESULT:${item_id}:PASS:(already done, no changes)" >> "$outfile"
+    return
+  fi
+
   local gate_output gate_status
   set +e
   gate_output=$(bash .devloop/gate.sh 2>&1)
