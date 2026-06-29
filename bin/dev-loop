@@ -1163,7 +1163,7 @@ VERDICT: REJECT
 
 Reject if the diff does more or less than the task, leaves the gate passing
 by accident rather than by correctness, or hides a problem the gate can't see."
-    verdict=$($CHECKER_CMD "$checker_prompt" 2>&1) || true
+    verdict=$(printf '%s\n' "$checker_prompt" | $CHECKER_CMD 2>&1) || true
     log_state "$state" "iter $iter — CHECKER" "$verdict"
 
     if printf '%s' "$verdict" | grep -qi '^VERDICT: APPROVE'; then
@@ -1381,7 +1381,7 @@ $(build_reviewer_prompt "$item_id" "$item_desc" "$item_scope" "$item_verify" "$a
   else
     reviewer_prompt=$(build_reviewer_prompt "$item_id" "$item_desc" "$item_scope" "$item_verify" "$agent_output" "$gate_output")
   fi
-  verdict=$(${CHECKER_CMD:-claude -p} "$reviewer_prompt" 2>&1) || true
+  verdict=$(printf '%s\n' "$reviewer_prompt" | ${CHECKER_CMD:-claude -p} 2>&1) || true
   log_state "$state" "ORCH iter $iter — REVIEWER — $item_id" "$verdict"
 
   if printf '%s' "$verdict" | grep -qi '^Review.*PASS' || printf '%s' "$verdict" | grep -qi 'Status: PASS'; then
