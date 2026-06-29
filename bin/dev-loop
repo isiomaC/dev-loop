@@ -1553,10 +1553,27 @@ cmd_orchestrate() {
     parse_item_block <<< "$block"
 
     local item_agent="${ITEM_AGENT:-implementer}"
+
+    # Reject multi-word agent types like "implementer and designer"
+    if echo "$item_agent" | grep -q '[[:space:]]'; then
+      echo "  ${C_RED}✗${C_RESET} invalid agent type '$item_agent' — fix CHECKLIST.md"
+      printf '%s\n' "$item_id: invalid agent type: $item_agent" >> "$escalated"
+      continue
+    fi
+
     local item_desc="${ITEM_DESC:-$item_id}"
     local item_scope="${ITEM_SCOPE:-}"
     local item_parallel="${ITEM_PARALLEL:-no}"
     local item_verify="${ITEM_VERIFY:-}"
+
+    # Auto-escalate deployment/release items — never run unattended
+    local combined_scope="${item_desc} ${item_scope}"
+    if echo "$combined_scope" | grep -qiE 'npm publish|deploy to|deploy$|release|cloudflare deploy|push to.*registry'; then
+      printf '%s\n' "$item_id: $item_desc" >> "$escalated"
+      log_state "$state" "ESCALATED" "Item $item_id: deployment/release — requires manual approval"
+      printf "  ${C_RED}⚠${C_RESET} auto-escalated (deploy): %s: %s\n" "$item_id" "$item_desc"
+      continue
+    fi
 
     # Check retry budget
     local attempts
