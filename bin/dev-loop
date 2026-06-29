@@ -639,7 +639,16 @@ log_state() {
 }
 
 attempts_for_task() {
-  local state="$1" key="$2"
+  local state="$1" key="$2" since_marker="${3:-}"
+  if [ -n "$since_marker" ]; then
+    # Only count attempts after the given marker (used by --continue)
+    local marker_line
+    marker_line=$(grep -nF "$since_marker" "$state" 2>/dev/null | tail -1 | cut -d: -f1)
+    if [ -n "$marker_line" ]; then
+      tail -n +"$marker_line" "$state" 2>/dev/null | grep -Fc "$key" || true
+      return
+    fi
+  fi
   grep -Fc "$key" "$state" 2>/dev/null || true
 }
 
@@ -1072,6 +1081,12 @@ cmd_run() {
     echo "Working on branch: $branch"
   fi
 
+  local run_marker=""
+  if $continue_mode; then
+    run_marker="RUN-START:$(date -u +%Y%m%d-%H%M%S)"
+    echo "## [$run_marker] Continue run" >> "$state"
+  fi
+
   local iter=0
   while true; do
     iter=$((iter + 1))
@@ -1096,7 +1111,7 @@ cmd_run() {
     fi
 
     local attempts
-    attempts=$(attempts_for_task "$state" "MAKER — task: $task")
+    attempts=$(attempts_for_task "$state" "MAKER — task: $task" "$run_marker")
     if [ "$attempts" -ge "$PER_TASK_MAX_RETRIES" ]; then
       printf '%s\n' "$task" >> "$escalated"
       log_state "$state" "ESCALATED" "Task exceeded $PER_TASK_MAX_RETRIES attempts without approval: $task"
@@ -1477,6 +1492,14 @@ cmd_orchestrate() {
     echo "Working on branch: $branch"
   fi
 
+  # On --continue, write a run-start marker so retry counts from prior
+  # runs are ignored. Only failures from THIS run count toward escalation.
+  local run_marker=""
+  if $continue_mode; then
+    run_marker="RUN-START:$(date -u +%Y%m%d-%H%M%S)"
+    echo "## [$run_marker] Continue run" >> "$state"
+  fi
+
   local iter=0
   local CURRENT_PHASE=""
   while true; do
@@ -1537,7 +1560,7 @@ cmd_orchestrate() {
 
     # Check retry budget
     local attempts
-    attempts=$(attempts_for_task "$state" "AGENT:${item_agent} — ${item_id}:")
+    attempts=$(attempts_for_task "$state" "AGENT:${item_agent} — ${item_id}:" "$run_marker")
     if [ "$attempts" -ge "$PER_TASK_MAX_RETRIES" ]; then
       printf '%s\n' "$item_id: $item_desc" >> "$escalated"
       log_state "$state" "ESCALATED" "Item $item_id exceeded $PER_TASK_MAX_RETRIES attempts."
