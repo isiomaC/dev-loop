@@ -1478,6 +1478,7 @@ cmd_orchestrate() {
   fi
 
   local iter=0
+  local CURRENT_PHASE=""
   while true; do
     iter=$((iter + 1))
     local elapsed_min=$(( ($(date +%s) - start_ts) / 60 ))
@@ -1546,8 +1547,19 @@ cmd_orchestrate() {
 
     local done_now
     done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
-    printf "${C_DIM}[%s/%s]${C_RESET} ${C_BOLD}%s:${C_RESET} %s  ${C_CYAN}[%s]${C_RESET}\n" \
+
+    # Track phase transitions
+    local phase_label
+    phase_label=$(grep -B100 "$item_id" "$checklist" 2>/dev/null | grep '^## Phase' | tail -1 | sed 's/^## //')
+    if [ "$phase_label" != "$CURRENT_PHASE" ]; then
+      CURRENT_PHASE="$phase_label"
+      printf "\n  ${C_BOLD}${C_CYAN}▸${C_RESET} ${C_BOLD}%s${C_RESET} ${C_DIM}(%s items)${C_RESET}\n" \
+        "$phase_label" "$total_items"
+    fi
+
+    printf "${C_DIM}[%s/%s]${C_RESET} ${C_BOLD}%s:${C_RESET} %s  ${C_CYAN}[%s]${C_RESET}" \
       "$done_now" "$total_items" "$item_id" "$item_desc" "$item_agent"
+    echo " ▸ dispatching..."
 
     local agent_cmd
     agent_cmd=$(get_agent_cmd "$item_agent")
@@ -1641,7 +1653,9 @@ cmd_orchestrate() {
           git add -A
           local pctype
           pctype=$(commit_type_for "$oagent")
-          git commit -q -m "$pctype: [$oid] $odesc"
+          if ! git diff --cached --quiet 2>/dev/null; then
+            git commit -q -m "$pctype: [$oid] $odesc" 2>/dev/null
+          fi
           log_state "$state" "ORCH iter $iter — COMMITTED [$oid]" "$oid"
           done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
           printf "    ${C_GREEN}✓${C_RESET} %s ${C_DIM}[%s/%s]${C_RESET}\n" "$oid" "$done_now" "$total_items"
@@ -1688,7 +1702,9 @@ cmd_orchestrate() {
         git add -A
         local ctype
         ctype=$(commit_type_for "$item_agent")
-        git commit -q -m "$ctype: [$item_id] $item_desc"
+        if ! git diff --cached --quiet 2>/dev/null; then
+          git commit -q -m "$ctype: [$item_id] $item_desc" 2>/dev/null
+        fi
         log_state "$state" "ORCH iter $iter — COMMITTED [$item_id]" "$item_id"
         done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
         printf "  ${C_GREEN}✓${C_RESET} %s ${C_DIM}[%s/%s]${C_RESET}\n" "$item_desc" "$done_now" "$total_items"
