@@ -1,33 +1,65 @@
 #!/usr/bin/env bash
 # dev-loop — a tool/model-agnostic spec-to-shipped-change loop.
 #
-# Drives an AGENT_CMD to implement one task at a time from .devloop/SPEC.md,
-# gates each attempt against the repo's own tests/build/lint, then sends the
-# diff to a separate CHECKER_CMD process for an independent approve/reject
-# before committing. Never pushes, never merges, never touches main/your
-# starting branch — it works on a new branch and stops for human review.
+# Two modes:
+#   run         — linear maker/checker loop against SPEC.md (one agent for everything)
+#   orchestrate — phase-based dispatch against CHECKLIST.md (specialized agents per task)
+#
+# Drives configured CLI commands (claude, opencode, aider, etc.), gates each attempt
+# against the repo's own tests/build/lint, then sends the diff to a separate
+# CHECKER_CMD process for independent approve/reject before committing.
+# Never pushes, never merges, never touches main/your starting branch.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TEMPLATES_DIR="$SCRIPT_DIR/../templates"
 
+# ── terminal colors ───────────────────────────────────────────────────────────
+if [ -t 1 ]; then
+  C_RESET='\033[0m'
+  C_RED='\033[31m'  C_GREEN='\033[32m'  C_YELLOW='\033[33m'
+  C_BLUE='\033[34m' C_MAGENTA='\033[35m' C_CYAN='\033[36m'
+  C_DIM='\033[2m'   C_BOLD='\033[1m'
+else
+  C_RESET='' C_RED='' C_GREEN='' C_YELLOW=''
+  C_BLUE='' C_MAGENTA='' C_CYAN='' C_DIM='' C_BOLD=''
+fi
+
 usage() {
   cat <<'EOF'
 Usage:
-  dev-loop init [target-dir]     Scaffold .devloop/ into target-dir (default: .)
-  dev-loop run  [target-dir]     Run the maker/checker loop until SPEC.md is
-                                  fully checked off or a hard stop is hit
-  dev-loop status [target-dir]   Show task progress and recent state
+  dev-loop init [target-dir]                   Scaffold .devloop/ + auto-discover project .md files
+  dev-loop setup [target-dir] [--agent X --checker Y]
+                                               Choose which coding agents to use. Interactive if
+                                                no flags, or specify --agent/--checker directly.
+  dev-loop discover [target-dir] [--checklist] Scan project .md files, update AGENTS.md source list.
+                                               With --checklist: generate CHECKLIST.md from found tasks
+  dev-loop generate [target-dir]               Read source files, dispatches architect to populate
+                                               AGENTS.md, CHECKLIST.md, and config.sh with real values.
+  dev-loop verify [target-dir]                 Check CHECKLIST.md items against discovered source files.
+                                               Flags items with no backing in any source doc.
+  dev-loop run [target-dir] [plan.md]          Linear loop — reads SPEC.md (or user-specified plan)
+  dev-loop orchestrate [target-dir] [plan.md]  Orchestrated dispatch — reads CHECKLIST.md (or user plan)
+  dev-loop orch [target-dir] [plan.md]         Short alias for orchestrate
+  dev-loop status [target-dir]                 Show task progress and recent state
 
-Config lives in <target-dir>/.devloop/config.sh (see config.sh.example).
+The optional plan.md replaces .devloop/SPEC.md or .devloop/CHECKLIST.md.
+The plan file can include a ## Commands section to specify agent commands:
+  ## Commands
+  - AGENT_CMD: claude -p --permission-mode acceptEdits
+  - CHECKER_CMD: claude -p --model opus
+
+Config falls back to <target-dir>/.devloop/config.sh (see config.sh.example).
 EOF
 }
 
+# ── init ─────────────────────────────────────────────────────────────────────
+
 cmd_init() {
   local target="${1:-.}"
-  mkdir -p "$target/.devloop"
+  mkdir -p "$target/.devloop" "$target/.devloop/dispatch" "$target/.devloop/agents"
   local f
-  for f in LOOP.md SPEC.md STATE.md gate.sh config.sh.example; do
+  for f in LOOP.md SPEC.md STATE.md gate.sh config.sh.example CHECKLIST.md AGENTS.md; do
     if [ -e "$target/.devloop/$f" ]; then
       echo "skip (exists): .devloop/$f"
     else
@@ -35,18 +67,556 @@ cmd_init() {
       echo "wrote: .devloop/$f"
     fi
   done
+  for f in "$TEMPLATES_DIR/dispatch/"*.md; do
+    local name
+    name=$(basename "$f")
+    if [ -e "$target/.devloop/dispatch/$name" ]; then
+      echo "skip (exists): .devloop/dispatch/$name"
+    else
+      cp "$f" "$target/.devloop/dispatch/$name"
+      echo "wrote: .devloop/dispatch/$name"
+    fi
+  done
+  for f in "$TEMPLATES_DIR/agents/"*.md; do
+    local name
+    name=$(basename "$f")
+    if [ -e "$target/.devloop/agents/$name" ]; then
+      echo "skip (exists): .devloop/agents/$name"
+    else
+      cp "$f" "$target/.devloop/agents/$name"
+      echo "wrote: .devloop/agents/$name"
+    fi
+  done
   chmod +x "$target/.devloop/gate.sh"
   touch "$target/.devloop/.escalated"
+
+  # Add .devloop/ to project .gitignore if not already present
+  local gi="$target/.gitignore"
+  if ! [ -f "$gi" ] || ! grep -qx '.devloop/' "$gi" 2>/dev/null; then
+    echo '.devloop/' >> "$gi"
+    echo "appended .devloop/ to .gitignore"
+  else
+    echo "skip (already in .gitignore): .devloop/"
+  fi
+
+  # Auto-discover existing project .md files and populate AGENTS.md
+  cmd_discover "$target"
+  echo ""
+
   cat <<EOF
 
 Next steps:
-  1. Edit $target/.devloop/SPEC.md — write the spec and task checklist.
-  2. Check $target/.devloop/gate.sh actually runs your tests/build/lint.
-  3. Optionally copy config.sh.example to config.sh to set AGENT_CMD,
-     CHECKER_CMD, and hard stops.
-  4. cd $target && dev-loop run
+  1. Edit .devloop/SPEC.md (linear) or .devloop/CHECKLIST.md (orchestrated).
+  2. Edit .devloop/AGENTS.md — fill in tech stack, commands, conventions.
+  3. Check .devloop/gate.sh actually runs your tests/build/lint.
+  4. Optionally copy config.sh.example to config.sh to set agent commands.
+  5. Run: dev-loop run  OR  dev-loop orchestrate
 EOF
 }
+
+# ── generate ───────────────────────────────────────────────────────────────────
+# Reads discovered source files and dispatches an agent to populate all .devloop/
+# templates with project-specific content. Solves two problems at once:
+#   1. Templates are generic placeholders → become project-specific
+#   2. AGENT_CMD/CHECKER_CMD are unset → auto-detected and configured
+
+# Auto-detect installed coding agents. Returns space-separated list of names.
+detect_installed_agents() {
+  local found=""
+  command -v claude >/dev/null 2>&1 && found="$found claude"
+  command -v opencode >/dev/null 2>&1 && found="$found opencode"
+  command -v aider >/dev/null 2>&1 && found="$found aider"
+  command -v codex >/dev/null 2>&1 && found="$found codex"
+  command -v gemini >/dev/null 2>&1 && found="$found gemini"
+  echo "$found"
+}
+
+cmd_generate() {
+  local target="${1:-.}"
+  require_devloop_dir "$target"
+  cd "$target"
+
+  local agents_md=.devloop/AGENTS.md
+  local checklist=.devloop/CHECKLIST.md
+
+  # Source config for agent commands
+  local AGENT_CMD="claude -p --permission-mode acceptEdits"
+  local AGENT_CMD_ARCHITECT=""
+  # shellcheck disable=SC1091
+  [ -f .devloop/config.sh ] && source .devloop/config.sh
+
+  # If no config.sh exists, suggest setup first
+  if [ ! -f .devloop/config.sh ]; then
+    echo "Note: .devloop/config.sh not found. Run 'dev-loop setup .' first to"
+    echo "choose which coding agents to use."
+    echo ""
+  fi
+
+  # ── Detect installed tools ──
+  local installed
+  installed=$(detect_installed_agents)
+  local detected_cmd=""
+  if echo "$installed" | grep -q claude; then
+    detected_cmd="claude -p --permission-mode acceptEdits"
+  elif echo "$installed" | grep -q opencode; then
+    detected_cmd="opencode run"
+  elif echo "$installed" | grep -q aider; then
+    detected_cmd="aider --yes --no-auto-commits"
+  elif [ -n "$installed" ]; then
+    detected_cmd="$(echo "$installed" | awk '{print $1}') -p"
+  else
+    detected_cmd="claude -p --permission-mode acceptEdits"
+  fi
+
+  echo "Detected: ${installed:-none}"
+  echo "Default agent: $detected_cmd"
+  echo ""
+
+  # ── Collect source file list ──
+  local source_files=()
+  while IFS= read -r line; do
+    local fp
+    fp=$(echo "$line" | sed -n 's/| [0-9]* | `\([^`]*\)` |.*/\1/p')
+    [ -z "$fp" ] && continue
+    [ -f "$fp" ] && source_files+=("$fp")
+  done < <(sed -n '/^## Source Files/,/^## /p' "$agents_md" 2>/dev/null | grep '^|')
+
+  if [ ${#source_files[@]} -eq 0 ]; then
+    echo "No source files found in AGENTS.md. Run 'dev-loop discover .' first."
+    exit 1
+  fi
+
+  echo "Reading ${#source_files[@]} source file(s) to populate templates..."
+  echo "This makes one API call to the architect agent."
+  echo ""
+
+  # Back up existing files before overwriting
+  for f in AGENTS.md CHECKLIST.md gate.sh config.sh; do
+    if [ -f ".devloop/$f" ]; then
+      cp ".devloop/$f" ".devloop/${f}.bak"
+    fi
+  done
+
+  # ── Build the generate prompt ──
+  local src_contents=""
+  for sf in "${source_files[@]}"; do
+    src_contents+="### $sf"$'\n\n'
+    src_contents+="$(cat "$sf")"$'\n\n'
+    src_contents+="---"$'\n\n'
+  done
+
+  local gen_prompt
+  gen_prompt="You are the ARCHITECT agent. Your job is to read the project's existing
+spec documents and populate dev-loop's configuration templates with
+project-specific content. Do NOT write any code — only config files.
+
+## Source Documents (read ALL of these)
+
+$src_contents
+
+## Files to Generate
+
+### 1. .devloop/AGENTS.md
+Overwrite this file completely. Fill it with concrete details extracted from
+the source documents. Replace ALL [PLACEHOLDERS] with real values:
+
+\`\`\`markdown
+# AGENTS.md — $(basename "$(pwd)") Conventions
+
+## Tech Stack
+- Language: [from tech-spec.md or plan.md]
+- Framework: [from source docs]
+- Database: [from source docs]
+- Platform targets: [CLI, web, mobile, etc.]
+
+## Project Commands
+| Command | What it does |
+|---------|-------------|
+| \`[actual test command]\` | Run the test suite |
+| \`[actual lint command]\` | Run the linter |
+| \`[actual build command]\` | Build |
+
+## Directory Structure
+[Actual project directory tree from source docs — use \`\`\`text blocks]
+
+## Code Conventions
+[Conventions extracted from source docs: naming, imports, patterns]
+
+## Testing
+- Framework: [from source docs]
+- Run with: \`[command]\`
+
+## Git Conventions
+- Branch naming: [from source docs or default to feature/xxx]
+\`\`\`
+
+### 2. .devloop/CHECKLIST.md
+Overwrite with a project-specific checklist derived from the source documents.
+Follow these rules:
+- REMOVE any phases that don't apply to this project (e.g., Visual Design for
+  a CLI tool, or Frontend UI for a backend service)
+- CREATE phases based on the ACTUAL implementation plan from the source docs
+- If the source docs have a phased delivery section, use those phase names
+- Each item MUST have: checkbox, agent type, scope, parallel flag, verify conditions
+- Agent types: architect (for design/planning items), implementer (for code),
+  designer (only if UI exists), tester (for tests), deployer (for Docker/CI),
+  documenter (for docs)
+- Make verify conditions concrete and testable (actual commands, not vague checks)
+
+### 3. .devloop/gate.sh
+Overwrite this file with the CORRECT test/lint/build commands for this project.
+This is the most critical file — it's the only objective pass/fail signal.
+
+Extract the ACTUAL commands from the source docs (AGENTS.md, tech-spec.md, etc.):
+- If the project uses \`pnpm\`, the gate should run \`pnpm test\`, \`pnpm run lint\`, etc.
+- If monorepo with Turborepo: \`pnpm run lint\`, \`pnpm run typecheck\`, \`pnpm run build\`
+- If no test framework yet: \`echo "no tests configured" && exit 0\`
+- The gate MUST represent real project verification. Exit 0 = pass.
+
+The structure should follow the existing gate.sh format (auto-detect branches)
+but filled with the actual project commands. Example for a pnpm monorepo:
+
+\`\`\`bash
+#!/usr/bin/env bash
+set -euo pipefail
+ran_something=0
+if [ -f pnpm-workspace.yaml ]; then
+  pnpm run lint --silent 2>/dev/null && ran_something=1
+  pnpm run typecheck 2>/dev/null && ran_something=1
+  pnpm run build --silent 2>/dev/null && ran_something=1
+fi
+[ "$ran_something" -eq 0 ] && echo "gate: nothing to run" >&2 && exit 1
+\`\`\`
+
+### 4. .devloop/config.sh
+If config.sh already exists (from dev-loop setup), KEEP the user's AGENT_CMD
+and CHECKER_CMD values — do NOT overwrite them. If it doesn't exist, create it
+with these defaults:
+- AGENT_CMD=\"${detected_cmd}\"
+- CHECKER_CMD=\"${detected_cmd}\"
+
+## Rules
+- Read EVERY source document before writing anything
+- Make CHECKLIST.md actionable: specific items, not vague descriptions
+- If the project has no UI, remove all designer/visual phases
+- Do NOT remove checkbox format or agent assignment fields
+- Do NOT commit, push, or touch git history
+- Do NOT create any source code files — only .devloop/ config files
+- If anything is genuinely ambiguous, note it with ESCALATE at the top
+"
+
+  # ── Dispatch architect agent ──
+  local agent_cmd
+  agent_cmd=$(get_agent_cmd "architect")
+  echo "Dispatching: $agent_cmd"
+
+  if ! command -v "${agent_cmd%% *}" >/dev/null 2>&1; then
+    echo "ERROR: '${agent_cmd%% *}' is not installed or not on PATH."
+    echo "Run 'dev-loop setup .' to choose an installed coding agent."
+    echo "Or edit .devloop/config.sh to set AGENT_CMD_ARCHITECT."
+    exit 1
+  fi
+
+  local agent_output agent_exit
+  set +e
+  agent_output=$($agent_cmd "$gen_prompt" 2>&1)
+  agent_exit=$?
+  set -e
+
+  if [ "$agent_exit" -ne 0 ]; then
+    echo "WARNING: agent exited with code $agent_exit"
+  fi
+  if [ -z "$agent_output" ]; then
+    echo "WARNING: agent produced no output — the command may not support this mode."
+    echo "  Command was: ${agent_cmd%% *} with a $(echo "$gen_prompt" | wc -c) byte prompt"
+    echo "  For direct file editing, use: claude -p --permission-mode acceptEdits"
+  fi
+
+  # ── Save output log ──
+  log_state ".devloop/STATE.md" "GENERATE — architect populated templates" "$agent_output"
+
+  # Show a preview of what the agent did
+  echo ""
+  echo "Agent response (first 10 lines):"
+  echo "$agent_output" | head -10
+  echo "..."
+
+  # ── Post-process: if agent didn't edit files, try to extract from output ──
+  local extracted=0
+  for target_file in AGENTS.md CHECKLIST.md gate.sh config.sh; do
+    local tf=".devloop/$target_file"
+    if [ -f "$tf.bak" ] && diff -q "$tf" "$tf.bak" >/dev/null 2>&1; then
+      # File unchanged by agent — try extracting from output
+      local extracted_content
+      extracted_content=$(echo "$agent_output" | awk -v f="$target_file" '
+        BEGIN { capture=0; content="" }
+        $0 ~ f { capture=1; next }
+        capture && /^```/ { capture=0; next }
+        capture { content = content $0 "\n" }
+        END { print content }
+      ')
+      if [ -n "$extracted_content" ] && [ "$extracted_content" != "" ]; then
+        printf '%s\n' "$extracted_content" > "$tf"
+        echo "  [OK] $target_file extracted from agent response"
+        extracted=$((extracted + 1))
+      fi
+    fi
+  done
+
+  # ── Verify files were actually modified (compare against backups) ──
+  local updated=0
+  if [ -f "$agents_md" ] && [ -f "$agents_md.bak" ]; then
+    if ! diff -q "$agents_md" "$agents_md.bak" >/dev/null 2>&1; then
+      echo "  [OK] AGENTS.md modified by agent"
+      updated=$((updated + 1))
+    else
+      echo "  [X]   AGENTS.md unchanged — agent did not edit it"
+      echo "        Check .devloop/STATE.md for the raw agent output"
+    fi
+  elif [ -f "$agents_md" ]; then
+    if ! grep -q '\[PROJECT_TEST_COMMAND\]' "$agents_md" 2>/dev/null; then
+      echo "  [OK] AGENTS.md populated (no placeholders remain)"
+      updated=$((updated + 1))
+    else
+      echo "  [X]   AGENTS.md still has placeholders — agent may not have edited it"
+    fi
+  fi
+
+  if [ -f "$checklist" ] && [ -f "$checklist.bak" ]; then
+    if ! diff -q "$checklist" "$checklist.bak" >/dev/null 2>&1; then
+      echo "  [OK] CHECKLIST.md modified by agent"
+      updated=$((updated + 1))
+    else
+      echo "  [X]   CHECKLIST.md unchanged — agent did not edit it"
+      echo "        Check .devloop/STATE.md for the raw agent output"
+    fi
+  elif [ -f "$checklist" ]; then
+    local item_count
+    item_count=$(grep -cE '^- \[[ x]\] ' "$checklist" 2>/dev/null || echo 0)
+    echo "  [OK] CHECKLIST.md has $item_count items"
+    updated=$((updated + 1))
+  fi
+
+  if [ -f .devloop/config.sh ] && [ -f .devloop/config.sh.bak ]; then
+    if ! diff -q .devloop/config.sh .devloop/config.sh.bak >/dev/null 2>&1; then
+      echo "  [OK] config.sh modified by agent"
+      updated=$((updated + 1))
+    else
+      echo "  [X]   config.sh unchanged — agent did not edit it"
+    fi
+  elif [ -f .devloop/config.sh ]; then
+    echo "  [OK] config.sh exists"
+    updated=$((updated + 1))
+  fi
+
+  if [ -f .devloop/gate.sh ] && [ -f .devloop/gate.sh.bak ]; then
+    if ! diff -q .devloop/gate.sh .devloop/gate.sh.bak >/dev/null 2>&1; then
+      echo "  [OK] gate.sh modified by agent"
+      updated=$((updated + 1))
+    else
+      echo "  [X]   gate.sh unchanged — agent did not edit it"
+    fi
+  elif [ -f .devloop/gate.sh ]; then
+    # Check if gate.sh has project-specific commands or is still generic
+    if grep -q 'pnpm\|cargo\|poetry\|go test\|make test' .devloop/gate.sh 2>/dev/null; then
+      echo "  [OK] gate.sh has project-specific commands"
+    else
+      echo "  [WARN] gate.sh may still be generic — verify it runs your actual tests"
+    fi
+    updated=$((updated + 1))
+  fi
+
+  echo ""
+  echo "Templates populated ($updated files). Next steps:"
+  if [ "$updated" -lt 2 ]; then
+    echo ""
+    echo "  NOTE: The agent may not have edited files. Some coding agents"
+    echo "  respond with text rather than editing files on disk."
+    echo "  For direct file editing, use: claude -p --permission-mode acceptEdits"
+    echo "  Raw agent output is in .devloop/STATE.md"
+  fi
+  echo "  1. dev-loop verify .     — check that all items have source backing"
+  echo "  2. Edit .devloop/CHECKLIST.md if needed"
+  echo "  3. dev-loop orchestrate . — run the build"
+}
+
+# ── setup ─────────────────────────────────────────────────────────────────────
+#
+# Interactive config wizard for selecting coding agents. Detects what's
+# installed, lets the user choose maker vs reviewer, and persists to
+# config.sh + config.sh.example. Can also run non-interactively with flags.
+#
+# Usage:
+#   dev-loop setup .                         # interactive wizard
+#   dev-loop setup . --agent opencode --checker claude   # non-interactive
+
+# Map agent name to its default command
+agent_cmd_for() {
+  local name="$1"
+  case "$name" in
+    claude)    echo "claude -p --permission-mode acceptEdits" ;;
+    opencode)  echo "opencode run" ;;
+    aider)     echo "aider --yes --no-auto-commits --message" ;;
+    codex)     echo "codex -p" ;;
+    gemini)    echo "gemini -p" ;;
+    *)         echo "$name -p" ;;
+  esac
+}
+
+cmd_setup() {
+  local target="${1:-.}"
+  shift  # remove target from argv, remaining are flags
+  require_devloop_dir "$target"
+  cd "$target"
+
+  local agent_name="" checker_name="" non_interactive=false
+
+  # Parse --agent/--checker flags (target already consumed by shift above)
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --agent)   agent_name="$2"; non_interactive=true; shift 2 ;;
+      --checker) checker_name="$2"; non_interactive=true; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  # ── Detect installed agents ──
+  local detected=() detected_cmds=()
+  if command -v claude >/dev/null 2>&1; then
+    detected+=("claude"); detected_cmds+=("claude -p --permission-mode acceptEdits")
+  fi
+  if command -v opencode >/dev/null 2>&1; then
+    detected+=("opencode"); detected_cmds+=("opencode run")
+  fi
+  if command -v aider >/dev/null 2>&1; then
+    detected+=("aider"); detected_cmds+=("aider --yes --no-auto-commits --message")
+  fi
+  if command -v codex >/dev/null 2>&1; then
+    detected+=("codex"); detected_cmds+=("codex -p")
+  fi
+  if command -v gemini >/dev/null 2>&1; then
+    detected+=("gemini"); detected_cmds+=("gemini -p")
+  fi
+
+  if [ ${#detected[@]} -eq 0 ]; then
+    echo "No coding agents detected locally. Install claude, opencode, aider, or similar."
+    echo "You can still set AGENT_CMD manually in .devloop/config.sh"
+    exit 1
+  fi
+
+  local maker_cmd="" checker_cmd=""
+
+  if $non_interactive; then
+    # ── Non-interactive mode ──
+    maker_cmd=$(agent_cmd_for "${agent_name:-${detected[0]}}")
+    checker_cmd=$(agent_cmd_for "${checker_name:-${detected[0]}}")
+    echo "Using --agent ${agent_name:-${detected[0]}} --checker ${checker_name:-${detected[0]}}"
+  else
+    # ── Interactive mode ──
+    echo ""
+    echo "Detected coding agents:"
+    local i=1
+    for d in "${detected[@]}"; do
+      echo "  $i. ${detected_cmds[$((i-1))]}"
+      ((i++))
+    done
+    echo ""
+
+    # Pick maker
+    local pick=""
+    echo "Maker (AGENT_CMD): which agent writes code?"
+    printf "  Choice [1-%d, default 1]: " ${#detected[@]}
+    read -r pick
+    pick="${pick:-1}"
+    if [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le "${#detected[@]}" ] 2>/dev/null; then
+      maker_cmd="${detected_cmds[$((pick-1))]}"
+    else
+      maker_cmd="${detected_cmds[0]}"
+    fi
+
+    # Pick reviewer
+    echo ""
+    echo "Reviewer (CHECKER_CMD): which agent reviews code?"
+    echo "  (Can be the same agent — it runs as a separate process with no maker context)"
+    printf "  Choice [1-%d, default 1]: " ${#detected[@]}
+    read -r pick
+    pick="${pick:-1}"
+    if [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le "${#detected[@]}" ] 2>/dev/null; then
+      checker_cmd="${detected_cmds[$((pick-1))]}"
+    else
+      checker_cmd="${detected_cmds[0]}"
+    fi
+  fi
+
+  # ── Write config.sh ──
+  cat > .devloop/config.sh <<CONFIG
+# dev-loop agent configuration — generated by 'dev-loop setup'
+# Run 'dev-loop setup .' again to change.
+
+# Maker: implements tasks (linear mode)
+AGENT_CMD="${maker_cmd}"
+
+# Reviewer: independent check before commit (both modes)
+CHECKER_CMD="${checker_cmd}"
+
+# Per-agent overrides for orchestrate mode (fall back to AGENT_CMD if unset)
+# AGENT_CMD_ARCHITECT="${maker_cmd}"
+# AGENT_CMD_DESIGNER="${maker_cmd}"
+# AGENT_CMD_IMPLEMENTER="${maker_cmd}"
+# AGENT_CMD_TESTER="${maker_cmd}"
+# AGENT_CMD_DEPLOYER="${maker_cmd}"
+# AGENT_CMD_DOCUMENTER="${maker_cmd}"
+
+# Budget constraints
+MAX_ITERS=40
+MAX_MINUTES=120
+PER_TASK_MAX_RETRIES=4
+CONFIG
+
+  # ── Write config.sh.example (reference with ALL detected agents) ──
+  {
+    echo "# dev-loop agent configuration reference"
+    echo "# Copy to config.sh and uncomment your choices."
+    echo ""
+    echo "# All detected agents on this machine:"
+    local j=1
+    for d in "${detected[@]}"; do
+      echo "#   ${detected_cmds[$((j-1))]}"
+      ((j++))
+    done
+    echo ""
+    echo "# Maker: implements tasks (linear mode or fallback for orchestrate)"
+    echo "AGENT_CMD=\"${maker_cmd}\""
+    echo ""
+    echo "# Reviewer: independent check before commit"
+    echo "CHECKER_CMD=\"${checker_cmd}\""
+    echo ""
+    echo "# Per-agent overrides for orchestrate mode"
+    echo "# AGENT_CMD_ARCHITECT=\"${maker_cmd}\""
+    echo "# AGENT_CMD_DESIGNER=\"${maker_cmd}\""
+    echo "# AGENT_CMD_IMPLEMENTER=\"${maker_cmd}\""
+    echo "# AGENT_CMD_TESTER=\"${maker_cmd}\""
+    echo "# AGENT_CMD_DEPLOYER=\"${maker_cmd}\""
+    echo "# AGENT_CMD_DOCUMENTER=\"${maker_cmd}\""
+    echo ""
+    echo "# Budget constraints"
+    echo "MAX_ITERS=40"
+    echo "MAX_MINUTES=120"
+    echo "PER_TASK_MAX_RETRIES=4"
+  } > .devloop/config.sh.example
+
+  echo ""
+  echo "Config written:"
+  echo "  .devloop/config.sh          (active — sourced by dev-loop)"
+  echo "  .devloop/config.sh.example  (reference — shows all detected agents)"
+  echo ""
+  echo "Maker:    ${maker_cmd}"
+  echo "Reviewer: ${checker_cmd}"
+  echo ""
+  echo "Run 'dev-loop setup .' to change at any time."
+}
+
+# ── shared helpers ───────────────────────────────────────────────────────────
 
 require_devloop_dir() {
   local target="$1"
@@ -56,18 +626,369 @@ require_devloop_dir() {
   fi
 }
 
+log_state() {
+  local state="$1" heading="$2" body="$3"
+  {
+    echo
+    echo "## [$(date -u +%Y-%m-%dT%H:%M:%SZ)] $heading"
+    echo '```'
+    printf '%s\n' "$body" | tail -n 150
+    echo '```'
+  } >> "$state"
+}
+
+attempts_for_task() {
+  local state="$1" key="$2"
+  grep -Fc "$key" "$state" 2>/dev/null || true
+}
+
+# ── status ───────────────────────────────────────────────────────────────────
+
+# ── discover ──────────────────────────────────────────────────────────────────
+#
+# Scans the project for .md files, ranks them by modification time, and updates
+# AGENTS.md with a prioritized source file list. If the project already has
+# checkbox tasks in any .md, optionally generates a CHECKLIST.md skeleton.
+
+cmd_discover() {
+  local target="${1:-.}" generate_checklist="${2:-}"
+  require_devloop_dir "$target"
+  cd "$target"
+
+  local ignore_dirs=".devloop .git node_modules dist build .next out target vendor"
+  local found=() mtimes=()
+
+  echo "Scanning project for .md files..."
+
+  # Find all .md files, excluding ignored dirs. Collect with mtime then sort.
+  local prune_args=""
+  for d in $ignore_dirs; do
+    prune_args="$prune_args -path ./$d -prune -o"
+  done
+
+  # Build temp file list with mtime:path, sort by mtime descending
+  local tmp_list
+  tmp_list=$(mktemp)
+  # shellcheck disable=SC2086
+  find . $prune_args -name '*.md' -type f -print0 2>/dev/null | while IFS= read -r -d '' fp; do
+    local mt
+    mt=$(stat -f '%m' "$fp" 2>/dev/null || stat -c '%Y' "$fp" 2>/dev/null || echo 0)
+    printf '%s\t%s\n' "$mt" "$fp" >> "$tmp_list"
+  done
+  sort -rn "$tmp_list" -o "$tmp_list" 2>/dev/null || sort -t$'\t' -k1 -rn "$tmp_list" -o "$tmp_list" 2>/dev/null || true
+
+  while IFS=$'\t' read -r mtime_val filepath; do
+    [ -z "$filepath" ] && continue
+    found+=("$filepath")
+    mtimes+=("$mtime_val")
+  done < "$tmp_list"
+  rm -f "$tmp_list"
+
+  if [ ${#found[@]} -eq 0 ]; then
+    echo "No .md files found in project."
+    return
+  fi
+
+  echo "Found ${#found[@]} markdown file(s)."
+
+  # ── Build the source files block for AGENTS.md ──
+  local src_block now_ts
+  now_ts=$(date +%s)
+  src_block=$'\n'"## Source Files (auto-discovered, newest first)"$'\n\n'
+  src_block+="These files define the project. Newer files take priority when information conflicts."$'\n\n'
+  src_block+="| # | File | Last modified | Age |"$'\n'
+  src_block+="|---|---|---|---|"$'\n'
+
+  local idx=1 total_tasks=0 task_files=()
+  for filepath in "${found[@]}"; do
+    local age_mins=$(( (now_ts - mtimes[idx-1]) / 60 ))
+    local age_str
+    if [ "$age_mins" -lt 60 ]; then
+      age_str="${age_mins}m ago"
+    elif [ "$age_mins" -lt 1440 ]; then
+      age_str="$(( age_mins / 60 ))h ago"
+    else
+      age_str="$(( age_mins / 1440 ))d ago"
+    fi
+    local mod_date
+    mod_date=$(date -r "${mtimes[idx-1]}" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "unknown")
+
+    src_block+="| $idx | \`$filepath\` | $mod_date | $age_str |"$'\n'
+
+    # Check for checkbox tasks in this file
+    if grep -qE '^- \[ \] ' "$filepath" 2>/dev/null; then
+      local task_count
+      task_count=$(grep -cE '^- \[ \] ' "$filepath" 2>/dev/null || echo 0)
+      total_tasks=$((total_tasks + task_count))
+      task_files+=("$filepath")
+    fi
+
+    ((idx++))
+  done
+
+  # ── Update AGENTS.md ──
+  local agents_md=".devloop/AGENTS.md"
+  if grep -q '^## Source Files' "$agents_md" 2>/dev/null; then
+    # Replace existing Source Files section
+    local tmp
+    tmp=$(mktemp)
+    awk '/^## Source Files/{skip=1; next} /^## / && skip{skip=0} !skip' "$agents_md" > "$tmp"
+    printf '%s\n' "$src_block" >> "$tmp"
+    mv "$tmp" "$agents_md"
+  else
+    printf '%s\n' "$src_block" >> "$agents_md"
+  fi
+  echo "Updated .devloop/AGENTS.md with source file list."
+
+  # ── Optionally generate CHECKLIST.md from discovered tasks ──
+  if [ "$generate_checklist" = "--checklist" ] || [ "$generate_checklist" = "-c" ]; then
+    if [ "$total_tasks" -gt 0 ]; then
+      echo "Found $total_tasks checkbox task(s) across ${#task_files[@]} file(s)."
+      echo "Generating .devloop/CHECKLIST.md..."
+
+      local checklist_out=".devloop/CHECKLIST.md"
+      {
+        echo "# Project Checklist (auto-generated from discovered tasks)"
+        echo ""
+        echo "Each item was extracted from project .md files. Agent assignments"
+        echo "default to \`implementer\` — edit to assign architect/designer/etc."
+        echo ""
+
+        local phase=1 item=1
+        for tf in "${task_files[@]}"; do
+          local phase_name
+          phase_name=$(head -1 "$tf" 2>/dev/null | sed 's/^# *//')
+          [ -z "$phase_name" ] && phase_name="From $tf"
+
+          echo "## Phase $phase: $phase_name"
+          echo ""
+
+          grep -E '^- \[ \] ' "$tf" 2>/dev/null | while IFS= read -r taskline; do
+            local task_text
+            task_text="${taskline#- \[ \] }"
+            echo "- [ ] $phase.$item $task_text"
+            echo "  **Agent:** implementer"
+            echo "  **Scope:** From \`$tf\`"
+            echo "  **Parallel:** no"
+            echo "  **Verify:**"
+            echo "  - TBD — add verification conditions"
+            echo ""
+            ((item++)) || true
+          done
+          ((phase++))
+        done
+      } > "$checklist_out"
+      echo "Wrote .devloop/CHECKLIST.md ($total_tasks items). Edit before running."
+    else
+      echo "No checkbox tasks (- [ ]) found in any .md file."
+      echo "Run 'dev-loop discover . --checklist' after adding tasks to your spec files."
+    fi
+  elif [ "$total_tasks" -gt 0 ]; then
+    echo ""
+    echo "Found $total_tasks checkbox task(s) across ${#task_files[@]} file(s)."
+    echo "Run 'dev-loop discover . --checklist' to generate CHECKLIST.md from them."
+  fi
+
+  echo ""
+  echo "Source files (newest first — highest priority):"
+  for filepath in "${found[@]}"; do
+    echo "  $filepath"
+  done
+}
+
+# Check if any significant term from an item description appears in source files.
+# Extracts key words (strips backticks, punctuation, common stop words) and tries
+# to match any of them — avoids the strictness of matching the entire description.
+# Args: item_text source_file1 source_file2 ...
+item_matches_source() {
+  local item_text="$1"
+  shift  # remaining args are source files
+
+  # Extract key terms: remove backticks, punctuation, keep words >= 4 chars
+  local cleaned
+  cleaned=$(echo "$item_text" | sed "s/\`//g; s/['\"]//g; s/[—–-]//g")
+  local word sf
+  for word in $cleaned; do
+    [ ${#word} -lt 4 ] && continue
+    case "$word" in
+      with|that|from|this|each|when|what|they|have|will|also|only|into|over|then|than|them|some|just|like|make|need|should) continue ;;
+    esac
+    for sf in "$@"; do
+      if grep -qiF "$word" "$sf" 2>/dev/null; then
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# ── verify ───────────────────────────────────────────────────────────────────
+#
+# Checks CHECKLIST.md items against discovered source files for coverage.
+# Flags items with no backing in any source doc. Does not modify anything.
+
+cmd_verify() {
+  local target="${1:-.}"
+  require_devloop_dir "$target"
+  cd "$target"
+
+  local checklist=.devloop/CHECKLIST.md
+  local agents_md=.devloop/AGENTS.md
+
+  if [ ! -f "$checklist" ]; then
+    echo "No .devloop/CHECKLIST.md found. Run 'dev-loop init .' first." >&2
+    exit 1
+  fi
+  if [ ! -f "$agents_md" ]; then
+    echo "No .devloop/AGENTS.md found. Run 'dev-loop discover .' first." >&2
+    exit 1
+  fi
+
+  # ── Extract source file list from AGENTS.md ──
+  local source_files=()
+  while IFS= read -r line; do
+    local fp
+    fp=$(echo "$line" | sed -n 's/| [0-9]* | `\([^`]*\)` |.*/\1/p')
+    [ -z "$fp" ] && continue
+    [ -f "$fp" ] && source_files+=("$fp")
+  done < <(sed -n '/^## Source Files/,/^## /p' "$agents_md" | grep '^|')
+
+  if [ ${#source_files[@]} -eq 0 ]; then
+    echo "No source files listed in AGENTS.md. Run 'dev-loop discover .' first."
+    exit 1
+  fi
+
+  echo "Verifying CHECKLIST.md against ${#source_files[@]} source file(s)..."
+  echo ""
+
+  # ── Extract items from CHECKLIST.md ──
+  local total_items=0 matched_items=0 unmatched_items=()
+  local current_item="" current_id=""
+
+  while IFS= read -r line; do
+    if echo "$line" | grep -qE '^- \[[ x]\] [0-9.]+'; then
+      # Process previous item
+      if [ -n "$current_item" ]; then
+        total_items=$((total_items + 1))
+        if item_matches_source "$current_item" "${source_files[@]}"; then
+          matched_items=$((matched_items + 1))
+          echo "  [OK]    $current_id: $current_item"
+        else
+          unmatched_items+=("$current_id|$current_item")
+          echo "  [NO SRC] $current_id: $current_item"
+        fi
+      fi
+      # Start new item
+      current_id=$(echo "$line" | sed -n 's/^- \[[ x]\] \([0-9.]*\) .*/\1/p')
+      current_item=$(echo "$line" | sed 's/^- \[[ x]\] [0-9.]* //')
+    fi
+  done < "$checklist"
+
+  # Process final item
+  if [ -n "$current_item" ]; then
+    total_items=$((total_items + 1))
+    if item_matches_source "$current_item" "${source_files[@]}"; then
+      matched_items=$((matched_items + 1))
+      echo "  [OK]    $current_id: $current_item"
+    else
+      unmatched_items+=("$current_id|$current_item")
+      echo "  [NO SRC] $current_id: $current_item"
+    fi
+  fi
+
+  echo ""
+  echo "Coverage: $matched_items/$total_items items have source backing."
+
+  if [ ${#unmatched_items[@]} -gt 0 ]; then
+    echo ""
+    echo "Items with NO matching source content:"
+    for u in "${unmatched_items[@]}"; do
+      local uid udesc
+      uid="${u%%|*}"
+      udesc="${u##*|}"
+      echo "  - [$uid] $udesc"
+    done
+    echo ""
+    echo "These items may be irrelevant to this project, or the source docs"
+    echo "may use different terminology. Review and edit CHECKLIST.md before running."
+  fi
+
+  # ── Check source sections that have NO checklist item ──
+  echo ""
+  echo "Source files with coverage notes:"
+  for sf in "${source_files[@]}"; do
+    local h2_count
+    h2_count=$(grep -cE '^## ' "$sf" 2>/dev/null || true)
+    echo "  $sf — $h2_count top-level section(s)"
+  done
+  echo ""
+  echo "Review that every important spec section has a corresponding checklist item."
+}
+
 cmd_status() {
   local target="${1:-.}"
   require_devloop_dir "$target"
-  local total done_n esc_n
-  total=$(grep -cE '^- \[[ x]\] ' "$target/.devloop/SPEC.md" || true)
-  done_n=$(grep -cE '^- \[x\] ' "$target/.devloop/SPEC.md" || true)
+  local file total done_n esc_n
+  if [ -f "$target/.devloop/CHECKLIST.md" ]; then
+    file="$target/.devloop/CHECKLIST.md"
+  else
+    file="$target/.devloop/SPEC.md"
+  fi
+  total=$(grep -cE '^- \[[ x]\] ' "$file" || true)
+  done_n=$(grep -cE '^- \[x\] ' "$file" || true)
   esc_n=$( [ -f "$target/.devloop/.escalated" ] && wc -l < "$target/.devloop/.escalated" | tr -d ' ' || echo 0)
   echo "Tasks: $done_n/$total done, $esc_n escalated"
   echo
   echo "--- recent STATE.md ---"
   tail -n 40 "$target/.devloop/STATE.md"
 }
+
+# ── conventional commit type ──────────────────────────────────────────────────
+#
+# Maps agent type to conventional commit prefix.
+commit_type_for() {
+  local agent="$1"
+  case "$agent" in
+    architect)   echo "docs" ;;
+    designer)    echo "design" ;;
+    implementer) echo "feat" ;;
+    tester)      echo "test" ;;
+    deployer)    echo "build" ;;
+    documenter)  echo "docs" ;;
+    reviewer)    echo "chore" ;;
+    *)           echo "feat" ;;
+  esac
+}
+
+# ── plan file commands parsing ────────────────────────────────────────────────
+#
+# Reads a ## Commands section from a plan file and outputs eval-ready assignments.
+# Example plan section:
+#   ## Commands
+#   - AGENT_CMD: claude -p --model sonnet
+#   - CHECKER_CMD: claude -p --model opus
+#   - MAX_ITERS: 20
+
+parse_plan_commands() {
+  local plan="$1"
+  [ ! -f "$plan" ] && return 0
+  local in_section=0 line key val
+  while IFS= read -r line; do
+    if echo "$line" | grep -qE '^##[[:space:]]+Commands'; then
+      in_section=1; continue
+    elif echo "$line" | grep -qE '^##'; then
+      in_section=0; continue
+    fi
+    [ "$in_section" -eq 0 ] && continue
+    key=$(echo "$line" | sed -n 's/^- *\([A-Z_][A-Z_]*\):.*/\1/p')
+    val=$(echo "$line" | sed -n 's/^- *[A-Z_][A-Z_]*: *\(.*\)/\1/p')
+    [ -z "$key" ] && continue
+    [ -z "$val" ] && continue
+    printf '%s=%s\n' "$key" "$val"
+  done < "$plan"
+}
+
+# ── linear mode: run ─────────────────────────────────────────────────────────
 
 first_unchecked_task() {
   local spec="$1" escalated="$2"
@@ -90,24 +1011,18 @@ mark_task_done() {
   mv "$tmp" "$spec"
 }
 
-attempts_for_task() {
-  local state="$1" task="$2"
-  grep -Fc "MAKER — task: $task" "$state" 2>/dev/null || true
-}
-
-log_state() {
-  local state="$1" heading="$2" body="$3"
-  {
-    echo
-    echo "## [$(date -u +%Y-%m-%dT%H:%M:%SZ)] $heading"
-    echo '```'
-    printf '%s\n' "$body" | tail -n 150
-    echo '```'
-  } >> "$state"
-}
-
 cmd_run() {
   local target="${1:-.}"
+  local user_spec="${2:-}"
+  local continue_mode=false
+
+  if [ "$user_spec" = "--continue" ]; then
+    continue_mode=true
+    user_spec=""
+  elif [ "${3:-}" = "--continue" ]; then
+    continue_mode=true
+  fi
+
   require_devloop_dir "$target"
   cd "$target"
 
@@ -119,7 +1034,23 @@ cmd_run() {
   # shellcheck disable=SC1091
   [ -f .devloop/config.sh ] && source .devloop/config.sh
 
-  local spec=.devloop/SPEC.md
+  local spec
+  if [ -n "$user_spec" ]; then
+    spec="$user_spec"
+    [ ! -f "$spec" ] && echo "Plan file not found: $spec" >&2 && exit 1
+    echo "Using plan file: $spec"
+  else
+    spec=.devloop/SPEC.md
+  fi
+
+  # Parse ## Commands section from the plan file (overrides config.sh)
+  local plan_cmds
+  plan_cmds=$(parse_plan_commands "$spec")
+  if [ -n "$plan_cmds" ]; then
+    eval "$plan_cmds"
+    echo "Loaded commands from plan file"
+  fi
+
   local state=.devloop/STATE.md
   local escalated=.devloop/.escalated
   touch "$escalated"
@@ -131,9 +1062,14 @@ cmd_run() {
 
   local start_ts branch
   start_ts=$(date +%s)
-  branch="devloop/$(date +%Y%m%d-%H%M%S)"
-  git checkout -b "$branch"
-  echo "Working on branch: $branch"
+  if $continue_mode && git branch --show-current | grep -q '^devloop/'; then
+    branch=$(git branch --show-current)
+    echo "Continuing on branch: $branch"
+  else
+    branch="devloop/$(date +%Y%m%d-%H%M%S)"
+    git checkout -b "$branch"
+    echo "Working on branch: $branch"
+  fi
 
   local iter=0
   while true; do
@@ -142,12 +1078,12 @@ cmd_run() {
 
     if [ "$iter" -gt "$MAX_ITERS" ]; then
       log_state "$state" "STOP" "Hard stop: exceeded MAX_ITERS=$MAX_ITERS. Review branch $branch by hand."
-      echo "Stopped: hit iteration budget ($MAX_ITERS)."
+      printf "${C_RED}⏹${C_RESET} Stopped: MAX_ITERS=%s\n" "$MAX_ITERS"
       break
     fi
     if [ "$elapsed_min" -ge "$MAX_MINUTES" ]; then
       log_state "$state" "STOP" "Hard stop: exceeded MAX_MINUTES=$MAX_MINUTES. Review branch $branch by hand."
-      echo "Stopped: hit time budget (${MAX_MINUTES}m)."
+      printf "${C_RED}⏹${C_RESET} Stopped: MAX_MINUTES=%sm\n" "$MAX_MINUTES"
       break
     fi
 
@@ -159,7 +1095,7 @@ cmd_run() {
     fi
 
     local attempts
-    attempts=$(attempts_for_task "$state" "$task")
+    attempts=$(attempts_for_task "$state" "MAKER — task: $task")
     if [ "$attempts" -ge "$PER_TASK_MAX_RETRIES" ]; then
       printf '%s\n' "$task" >> "$escalated"
       log_state "$state" "ESCALATED" "Task exceeded $PER_TASK_MAX_RETRIES attempts without approval: $task"
@@ -232,7 +1168,7 @@ by accident rather than by correctness, or hides a problem the gate can't see."
     if printf '%s' "$verdict" | grep -qi '^VERDICT: APPROVE'; then
       mark_task_done "$spec" "$task"
       git add -A
-      git commit -q -m "devloop: $task"
+      git commit -q -m "feat: $task"
       log_state "$state" "iter $iter — COMMITTED" "$task"
       echo "  approved + committed"
     else
@@ -248,14 +1184,552 @@ by accident rather than by correctness, or hides a problem the gate can't see."
   echo "Nothing was pushed or merged. Review the diff and STATE.md, then open a PR by hand."
 }
 
+# ── orchestrate mode ─────────────────────────────────────────────────────────
+#
+# Reads .devloop/CHECKLIST.md (structured format with agent assignments).
+# For each item:
+#   1. Parses the agent type (architect, designer, implementer, tester, deployer, documenter)
+#   2. Loads the matching dispatch template from .devloop/dispatch/<agent>.md
+#   3. Fills in the template with item specifics from CHECKLIST.md
+#   4. Runs the configured AGENT_CMD_<TYPE> with the filled prompt
+#   5. Gates against .devloop/gate.sh
+#   6. Runs CHECKER_CMD as reviewer (separate process, no maker context)
+#   7. On PASS: marks [x], commits. On FAIL: retries (max 3).
+#   8. Intra-phase parallelism: items marked Parallel: yes run concurrently.
+
+# Parse a structured CHECKLIST.md item section into variables.
+# Reads from stdin (the item's block of lines). Sets these global-ish vars:
+#   ITEM_ID, ITEM_DESC, ITEM_AGENT, ITEM_SCOPE, ITEM_PARALLEL, ITEM_PARALLEL_WITH, ITEM_VERIFY
+parse_item_block() {
+  ITEM_ID=""; ITEM_DESC=""; ITEM_AGENT=""; ITEM_SCOPE=""
+  ITEM_PARALLEL="no"; ITEM_PARALLEL_WITH=""; ITEM_VERIFY=""
+  local in_verify=0 line
+  while IFS= read -r line; do
+    if echo "$line" | grep -qE '^- \[[ x]\] '; then
+      ITEM_ID=$(echo "$line" | sed -n 's/^- \[[ x]\] \([0-9.]*\) .*/\1/p')
+      ITEM_DESC=$(echo "$line" | sed -n 's/^- \[[ x]\] [0-9.]* \(.*\)/\1/p')
+    elif [[ "$line" =~ \*\*Agent:\*\* ]]; then
+      ITEM_AGENT=$(echo "$line" | sed 's/.*\*\*Agent:\*\* *//')
+    elif [[ "$line" =~ \*\*Scope:\*\* ]]; then
+      ITEM_SCOPE=$(echo "$line" | sed 's/.*\*\*Scope:\*\* *//')
+    elif [[ "$line" =~ \*\*Parallel:\*\* ]]; then
+      ITEM_PARALLEL=$(echo "$line" | sed 's/.*\*\*Parallel:\*\* *//')
+    elif [[ "$line" =~ \*\*Parallel-with:\*\* ]]; then
+      ITEM_PARALLEL_WITH=$(echo "$line" | sed 's/.*\*\*Parallel-with:\*\* *//')
+    elif [[ "$line" =~ \*\*Verify:\*\* ]]; then
+      in_verify=1
+    elif [ "$in_verify" -eq 1 ] && [[ "$line" =~ ^- ]]; then
+      local v
+      v=$(echo "$line" | sed 's/^- *//')
+      if [ -n "$ITEM_VERIFY" ]; then
+        ITEM_VERIFY="$ITEM_VERIFY"$'\n'"- $v"
+      else
+        ITEM_VERIFY="- $v"
+      fi
+    else
+      in_verify=0
+    fi
+  done
+}
+
+# Get the raw text block for a specific item from CHECKLIST.md.
+# Returns the matched line verbatim (with checkbox prefix) plus all following
+# lines until the next checkbox line.
+get_item_block() {
+  local checklist="$1" item_id="$2"
+  awk -v id="$item_id" '
+    BEGIN { found=0 }
+    /^- \[[ x]\] / {
+      if (found) exit
+      # Check if this line matches the target id (after stripping prefix)
+      line=$0; sub(/^- \[[ x]\] /, "", line)
+      if (index(line, id " ") == 1 || line == id) { found=1; print; next }
+    }
+    found { print }
+  ' "$checklist"
+}
+
+# Mark an item [x] in CHECKLIST.md
+mark_orchestrate_done() {
+  local checklist="$1" item_id="$2" tmp
+  tmp=$(mktemp)
+  awk -v id="$item_id" '
+    /^- \[ \] / {
+      line=$0; sub(/^- \[ \] /, "", line)
+      if (index(line, id " ") == 1 || line == id) {
+        sub(/^- \[ \] /, "- [x] "); print; next
+      }
+    }
+    { print }
+  ' "$checklist" > "$tmp"
+  mv "$tmp" "$checklist"
+}
+
+# Fill a dispatch template with item specifics. Prepends the agent persona
+# from .devloop/agents/<agent>.md. Falls back to template-only if no persona.
+fill_template() {
+  local agent_type="$1" item_id="$2" item_desc="$3" item_scope="$4"
+  local persona_file=".devloop/agents/${agent_type}.md"
+  local dispatch_file=".devloop/dispatch/${agent_type}.md"
+
+  local template
+  if [ -f "$dispatch_file" ]; then
+    template=$(cat "$dispatch_file")
+  else
+    echo "ERROR: no dispatch template at $dispatch_file" >&2
+    echo ""
+    return
+  fi
+
+  template=${template//"[ITEM_ID]"/$item_id}
+  template=${template//"[ITEM_DESCRIPTION]"/$item_desc}
+  template=${template//"[TASK_DESCRIPTION]"/$item_desc}
+  template=${template//"[TASK_SCOPE]"/$item_scope}
+  template=${template//"[ITEM_SCOPE]"/$item_scope}
+  template=${template//"[PROJECT_ROOT]"/$(pwd)}
+
+  if [ -f "$persona_file" ]; then
+    printf '%s\n\n---\n\n%s\n' "$(cat "$persona_file")" "$template"
+  else
+    printf '%s\n' "$template"
+  fi
+}
+
+# Build reviewer prompt with fuller context
+build_reviewer_prompt() {
+  local item_id="$1" item_desc="$2" item_scope="$3" item_verify="$4"
+  local agent_report="$5" gate_output="$6"
+  local diff_text
+  diff_text=$(git diff)
+  local rtemplate
+  rtemplate=$(cat .devloop/dispatch/reviewer.md)
+
+  local prompt="$rtemplate"
+  prompt=${prompt//"[ITEM_ID]"/$item_id}
+  prompt=${prompt//"[ITEM_DESCRIPTION]"/$item_desc}
+  prompt=${prompt//"[ITEM_SCOPE]"/$item_scope}
+  prompt=${prompt//"[VERIFICATION_CONDITIONS]"/$item_verify}
+  prompt=${prompt//"[FULL SPEC from architect for this item]"/"See scope above. Verify conditions: $item_verify"}
+  prompt=${prompt//"[LIST of files changed by the agent]"/$diff_text}
+  # Escape single quote: use a variable to hold the pattern
+  local apattern="[AGENT'S REPORT]"
+  prompt=${prompt//"$apattern"/$agent_report}
+  prompt=${prompt//"[PROJECT_ROOT]"/$(pwd)}
+  echo "$prompt"
+}
+
+# Get the agent command for a given type. Falls back to AGENT_CMD.
+get_agent_cmd() {
+  local atype="$1" fallback="${AGENT_CMD:-claude -p --permission-mode acceptEdits}"
+  case "$atype" in
+    architect)   echo "${AGENT_CMD_ARCHITECT:-$fallback}" ;;
+    designer)    echo "${AGENT_CMD_DESIGNER:-$fallback}" ;;
+    implementer) echo "${AGENT_CMD_IMPLEMENTER:-$fallback}" ;;
+    tester)      echo "${AGENT_CMD_TESTER:-$fallback}" ;;
+    deployer)    echo "${AGENT_CMD_DEPLOYER:-$fallback}" ;;
+    documenter)  echo "${AGENT_CMD_DOCUMENTER:-$fallback}" ;;
+    *)           echo "$fallback" ;;
+  esac
+}
+
+# Run a single orchestrate item (dispatched as a background job for parallelism).
+# Writes results to a temp file so the parent can collect them.
+run_orchestrate_item() {
+  local item_id="$1" item_desc="$2" item_agent="$3" item_scope="$4" item_verify="$5"
+  local state="$6" escalated="$7" agent_cmd="$8" iter="$9"
+  local outfile="${10}"  # temp file for results
+
+  local dispatch_template=".devloop/dispatch/${item_agent}.md"
+  if [ ! -f "$dispatch_template" ]; then
+    echo "ORCH_RESULT:${item_id}:SKIP:no dispatch template for ${item_agent}" >> "$outfile"
+    return
+  fi
+
+  local agent_prompt agent_output
+  agent_prompt=$(fill_template "$item_agent" "$item_id" "$item_desc" "$item_scope")
+  agent_output=$($agent_cmd "$agent_prompt" 2>&1) || true
+
+  log_state "$state" "ORCH iter $iter — AGENT:$item_agent — $item_id: $item_desc" "$agent_output"
+
+  if printf '%s' "$agent_output" | head -n1 | grep -qi '^ESCALATE'; then
+    printf '%s\n' "$item_id: $item_desc" >> "$escalated"
+    log_state "$state" "ESCALATED" "Agent escalated item $item_id: $(printf '%s' "$agent_output" | head -n1)"
+    echo "ORCH_RESULT:${item_id}:ESCALATE:$(printf '%s' "$agent_output" | head -n1)" >> "$outfile"
+    return
+  fi
+
+  local gate_output gate_status
+  set +e
+  gate_output=$(bash .devloop/gate.sh 2>&1)
+  gate_status=$?
+  set -e
+  log_state "$state" "ORCH iter $iter — GATE — $item_id (exit $gate_status)" "$gate_output"
+
+  if [ "$gate_status" -ne 0 ]; then
+    echo "ORCH_RESULT:${item_id}:GATE_FAIL:$gate_output" >> "$outfile"
+    return
+  fi
+
+  local reviewer_prompt verdict reviewer_persona
+  reviewer_persona=".devloop/agents/reviewer.md"
+  if [ -f "$reviewer_persona" ]; then
+    reviewer_prompt="$(cat "$reviewer_persona")
+
+---
+$(build_reviewer_prompt "$item_id" "$item_desc" "$item_scope" "$item_verify" "$agent_output" "$gate_output")"
+  else
+    reviewer_prompt=$(build_reviewer_prompt "$item_id" "$item_desc" "$item_scope" "$item_verify" "$agent_output" "$gate_output")
+  fi
+  verdict=$(${CHECKER_CMD:-claude -p} "$reviewer_prompt" 2>&1) || true
+  log_state "$state" "ORCH iter $iter — REVIEWER — $item_id" "$verdict"
+
+  if printf '%s' "$verdict" | grep -qi '^Review.*PASS' || printf '%s' "$verdict" | grep -qi 'Status: PASS'; then
+    echo "ORCH_RESULT:${item_id}:PASS:$verdict" >> "$outfile"
+  else
+    echo "ORCH_RESULT:${item_id}:FAIL:$verdict" >> "$outfile"
+  fi
+}
+
+cmd_orchestrate() {
+  local target="${1:-.}"
+  local user_checklist="${2:-}"
+  local continue_mode=false
+
+  # Separate --continue flag from user_checklist
+  if [ "$user_checklist" = "--continue" ]; then
+    continue_mode=true
+    user_checklist=""
+  elif [ "${3:-}" = "--continue" ]; then
+    continue_mode=true
+  fi
+
+  require_devloop_dir "$target"
+  cd "$target"
+
+  # ── config ──
+  local AGENT_CMD="claude -p --permission-mode acceptEdits"
+  local CHECKER_CMD="claude -p"
+  local AGENT_CMD_ARCHITECT=""
+  local AGENT_CMD_DESIGNER=""
+  local AGENT_CMD_IMPLEMENTER=""
+  local AGENT_CMD_TESTER=""
+  local AGENT_CMD_DEPLOYER=""
+  local AGENT_CMD_DOCUMENTER=""
+  local MAX_ITERS=50
+  local MAX_MINUTES=180
+  local PER_TASK_MAX_RETRIES=4
+  # shellcheck disable=SC1091
+  [ -f .devloop/config.sh ] && source .devloop/config.sh
+
+  local checklist
+  if [ -n "$user_checklist" ]; then
+    checklist="$user_checklist"
+    [ ! -f "$checklist" ] && echo "Plan file not found: $checklist" >&2 && exit 1
+    echo "Using plan file: $checklist"
+  else
+    checklist=.devloop/CHECKLIST.md
+  fi
+
+  # Parse ## Commands section from the plan file (overrides config.sh)
+  local plan_cmds
+  plan_cmds=$(parse_plan_commands "$checklist")
+  if [ -n "$plan_cmds" ]; then
+    eval "$plan_cmds"
+    echo "Loaded commands from plan file"
+  fi
+
+  local state=.devloop/STATE.md
+  local escalated=.devloop/.escalated
+  touch "$escalated"
+
+  if [ ! -f "$checklist" ]; then
+    echo "No .devloop/CHECKLIST.md found and no plan file specified. Run 'dev-loop init .' first." >&2
+    exit 1
+  fi
+
+  if ! command -v git >/dev/null 2>&1 || ! git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "dev-loop requires a git repo." >&2
+    exit 1
+  fi
+
+  local start_ts branch
+  start_ts=$(date +%s)
+
+  # ── Count total items for progress display ──
+  local total_items
+  total_items=$(grep -cE '^- \[[ x]\] ' "$checklist" 2>/dev/null || echo 0)
+
+  if $continue_mode && git branch --show-current | grep -q '^devloop/'; then
+    branch=$(git branch --show-current)
+    echo "Continuing on branch: $branch"
+  else
+    branch="devloop/$(date +%Y%m%d-%H%M%S)"
+    git checkout -b "$branch"
+    echo "Working on branch: $branch"
+  fi
+
+  local iter=0
+  while true; do
+    iter=$((iter + 1))
+    local elapsed_min=$(( ($(date +%s) - start_ts) / 60 ))
+
+    if [ "$iter" -gt "$MAX_ITERS" ]; then
+      log_state "$state" "STOP" "Hard stop: exceeded MAX_ITERS=$MAX_ITERS."
+      printf "${C_RED}⏹${C_RESET} Stopped: MAX_ITERS=%s\n" "$MAX_ITERS"
+      break
+    fi
+    if [ "$elapsed_min" -ge "$MAX_MINUTES" ]; then
+      log_state "$state" "STOP" "Hard stop: exceeded MAX_MINUTES=$MAX_MINUTES."
+      printf "${C_RED}⏹${C_RESET} Stopped: MAX_MINUTES=%sm\n" "$MAX_MINUTES"
+      break
+    fi
+
+    # Find first unchecked item, skipping escalated ones
+    local item_id item_line
+    while IFS= read -r item_line; do
+      item_id=$(echo "$item_line" | sed -n 's/^- \[ \] \([0-9.]*\) .*/\1/p')
+      local escaped_id
+      escaped_id="${item_id//./\\.}"
+      if [ -s "$escalated" ] && grep -q "^${escaped_id}:" "$escalated" 2>/dev/null; then
+        continue  # skip escalated, try next
+      fi
+      break  # found a non-escalated item
+    done < <(grep -E '^- \[ \] ' "$checklist")
+
+    if [ -z "$item_id" ]; then
+      log_state "$state" "DONE" "All remaining items are checked or escalated."
+      printf "${C_GREEN}✓${C_RESET} All items complete or escalated.\n"
+      break
+    fi
+
+    # Parse item metadata
+    local block
+    block=$(get_item_block "$checklist" "$item_id")
+    if [ -z "$block" ]; then
+      local unparseable_count
+      unparseable_count=$(grep -c "cannot parse item $item_id" "$state" 2>/dev/null || true)
+      log_state "$state" "ORCH — cannot parse item" "$item_id"
+      if [ "$unparseable_count" -ge 2 ]; then
+        printf '%s\n' "$item_id: (unparseable)" >> "$escalated"
+        echo "  escalated: cannot parse item $item_id after 3 attempts"
+      else
+        echo "  warning: could not parse item $item_id, retrying"
+      fi
+      continue
+    fi
+    parse_item_block <<< "$block"
+
+    local item_agent="${ITEM_AGENT:-implementer}"
+    local item_desc="${ITEM_DESC:-$item_id}"
+    local item_scope="${ITEM_SCOPE:-}"
+    local item_parallel="${ITEM_PARALLEL:-no}"
+    local item_verify="${ITEM_VERIFY:-}"
+
+    # Check retry budget
+    local attempts
+    attempts=$(attempts_for_task "$state" "AGENT:${item_agent} — ${item_id}:")
+    if [ "$attempts" -ge "$PER_TASK_MAX_RETRIES" ]; then
+      printf '%s\n' "$item_id: $item_desc" >> "$escalated"
+      log_state "$state" "ESCALATED" "Item $item_id exceeded $PER_TASK_MAX_RETRIES attempts."
+      printf "  ${C_RED}⚠${C_RESET} escalated (too many retries): %s: %s\n" "$item_id" "$item_desc"
+      continue
+    fi
+
+    local done_now
+    done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
+    printf "${C_DIM}[%s/%s]${C_RESET} ${C_BOLD}%s:${C_RESET} %s  ${C_CYAN}[%s]${C_RESET}\n" \
+      "$done_now" "$total_items" "$item_id" "$item_desc" "$item_agent"
+
+    local agent_cmd
+    agent_cmd=$(get_agent_cmd "$item_agent")
+
+    # ── Phase-boundary parallelism ──
+    # If this item is parallel, collect all parallel items in this phase
+    # and dispatch them concurrently. Otherwise sequential.
+    if [ "$item_parallel" = "yes" ]; then
+      local phase_prefix
+      phase_prefix=$(echo "$item_id" | cut -d. -f1)
+      local pids=() outfiles=()
+      local item_meta_list=()
+      local remaining_items
+
+      # Collect the current item + subsequent parallel items in same phase.
+      # Store as "id|desc|agent" tuples so commits get the right message and type.
+      local item_meta_list=()
+      item_meta_list+=("$item_id|$item_desc|$item_agent")
+      local tmpout
+      tmpout=$(mktemp)
+      outfiles+=("$tmpout")
+
+      # Start the first item in background
+      run_orchestrate_item "$item_id" "$item_desc" "$item_agent" "$item_scope" "$item_verify" \
+        "$state" "$escalated" "$agent_cmd" "$iter" "$tmpout" &
+      pids+=($!)
+
+      # Look ahead for more parallel items in the same phase
+      remaining_items=$(grep -E '^- \[ \] ' "$checklist" | tail -n +2 || true)
+      while IFS= read -r next_line; do
+        local next_id
+        next_id=$(echo "$next_line" | sed -n 's/^- \[ \] \([0-9.]*\) .*/\1/p')
+        [ -z "$next_id" ] && continue
+
+        local next_phase
+        next_phase=$(echo "$next_id" | cut -d. -f1)
+        if [ "$next_phase" != "$phase_prefix" ]; then
+          break  # different phase, stop looking
+        fi
+
+        local next_block next_parallel
+        next_block=$(get_item_block "$checklist" "$next_id")
+        [ -z "$next_block" ] && continue
+        parse_item_block <<< "$next_block"
+        next_parallel="${ITEM_PARALLEL:-no}"
+
+        if [ "$next_parallel" != "yes" ]; then
+          break  # sequential item encountered, stop batch
+        fi
+
+        local next_agent next_desc next_scope next_verify next_cmd
+        next_agent="${ITEM_AGENT:-implementer}"
+        next_desc="${ITEM_DESC:-$next_id}"
+        next_scope="${ITEM_SCOPE:-}"
+        next_verify="${ITEM_VERIFY:-}"
+        next_cmd=$(get_agent_cmd "$next_agent")
+
+        local next_tmpout
+        next_tmpout=$(mktemp)
+        outfiles+=("$next_tmpout")
+        item_meta_list+=("$next_id|$next_desc|$next_agent")
+
+        run_orchestrate_item "$next_id" "$next_desc" "$next_agent" "$next_scope" "$next_verify" \
+          "$state" "$escalated" "$next_cmd" "$iter" "$next_tmpout" &
+        pids+=($!)
+      done <<< "$remaining_items"
+
+      # Wait for all parallel items to finish
+      for pid in "${pids[@]}"; do
+        wait "$pid" || true
+      done
+
+      # Process results: each has PASS/FAIL/ESCALATE/GATE_FAIL
+      local all_passed=true
+      local result_idx=0
+      for meta in "${item_meta_list[@]}"; do
+        local oid odesc oagent
+        oid="${meta%%|*}"
+        odesc="${meta#*|}"; odesc="${odesc%%|*}"
+        oagent="${meta##*|}"
+
+        local result_line
+        result_line=$(grep "^ORCH_RESULT:${oid}:" "${outfiles[$result_idx]}" 2>/dev/null || echo "ORCH_RESULT:${oid}:ERROR:no result")
+        local status
+        status=$(echo "$result_line" | cut -d: -f3)
+        local detail
+        detail=$(echo "$result_line" | cut -d: -f4-)
+
+        if [ "$status" = "PASS" ]; then
+          mark_orchestrate_done "$checklist" "$oid"
+          git add -A
+          local pctype
+          pctype=$(commit_type_for "$oagent")
+          git commit -q -m "$pctype: [$oid] $odesc"
+          log_state "$state" "ORCH iter $iter — COMMITTED [$oid]" "$oid"
+          done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
+          printf "    ${C_GREEN}✓${C_RESET} %s ${C_DIM}[%s/%s]${C_RESET}\n" "$oid" "$done_now" "$total_items"
+        elif [ "$status" = "ESCALATE" ]; then
+          printf "    ${C_RED}⚠${C_RESET} [%s] escalated\n" "$oid"
+          all_passed=false
+        elif [ "$status" = "FAIL" ]; then
+          printf "    ${C_YELLOW}✗${C_RESET} [%s] rejected\n" "$oid"
+          all_passed=false
+        elif [ "$status" = "GATE_FAIL" ]; then
+          printf "    ${C_YELLOW}⟳${C_RESET} [%s] gate failed\n" "$oid"
+          all_passed=false
+        else
+          printf "    ${C_RED}?${C_RESET} [%s] unexpected: %s\n" "$oid" "$status"
+          all_passed=false
+        fi
+        ((result_idx++)) || true
+      done
+
+      # Clean up temp files
+      for f in "${outfiles[@]}"; do
+        rm -f "$f"
+      done
+
+      # If not all passed, give the failed ones a chance to retry next iteration
+      # (they won't be marked done, so the loop will pick them up again)
+    else
+      # ── Sequential dispatch ──
+      local tmpout
+      tmpout=$(mktemp)
+      run_orchestrate_item "$item_id" "$item_desc" "$item_agent" "$item_scope" "$item_verify" \
+        "$state" "$escalated" "$agent_cmd" "$iter" "$tmpout"
+
+      local result_line
+      result_line=$(grep "^ORCH_RESULT:${item_id}:" "$tmpout" 2>/dev/null || echo "ORCH_RESULT:${item_id}:ERROR:no result")
+      local status
+      status=$(echo "$result_line" | cut -d: -f3)
+      local detail
+      detail=$(echo "$result_line" | cut -d: -f4-)
+      rm -f "$tmpout"
+
+      if [ "$status" = "PASS" ]; then
+        mark_orchestrate_done "$checklist" "$item_id"
+        git add -A
+        local ctype
+        ctype=$(commit_type_for "$item_agent")
+        git commit -q -m "$ctype: [$item_id] $item_desc"
+        log_state "$state" "ORCH iter $iter — COMMITTED [$item_id]" "$item_id"
+        done_now=$(grep -cE '^- \[x\] ' "$checklist" 2>/dev/null || echo 0)
+        printf "  ${C_GREEN}✓${C_RESET} %s ${C_DIM}[%s/%s]${C_RESET}\n" "$item_desc" "$done_now" "$total_items"
+      elif [ "$status" = "ESCALATE" ]; then
+        printf "  ${C_RED}⚠${C_RESET} escalated: %s\n" "$detail"
+        break
+      elif [ "$status" = "FAIL" ]; then
+        printf "  ${C_YELLOW}✗${C_RESET} reviewer rejected, retrying\n"
+      elif [ "$status" = "GATE_FAIL" ]; then
+        printf "  ${C_YELLOW}⟳${C_RESET} gate failed, retrying\n"
+      else
+        echo "  unexpected result: $status — retrying"
+      fi
+    fi
+  done
+
+  local total done_n
+  total=$(grep -cE '^- \[[ x]\] ' "$checklist" || true)
+  done_n=$(grep -cE '^- \[x\] ' "$checklist" || true)
+  echo ""
+  if [ "$done_n" -eq "$total" ]; then
+    printf "${C_GREEN}──────────────────────────────────────${C_RESET}\n"
+    printf "${C_GREEN}  ✓ Complete: %s/%s items done${C_RESET}\n" "$done_n" "$total"
+    printf "${C_GREEN}──────────────────────────────────────${C_RESET}\n"
+  else
+    printf "${C_YELLOW}──────────────────────────────────────${C_RESET}\n"
+    printf "  ${C_YELLOW}%s/%s${C_RESET} items done, ${C_RED}%s${C_RESET} remaining\n" \
+      "$done_n" "$total" "$((total - done_n))"
+    printf "${C_YELLOW}──────────────────────────────────────${C_RESET}\n"
+  fi
+  echo "Branch: $branch  |  Nothing was pushed or merged."
+  echo "Review STATE.md and git diff, then open a PR by hand."
+}
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
 main() {
   local sub="${1:-}"
   shift || true
   case "$sub" in
-    init) cmd_init "${1:-.}" ;;
-    run) cmd_run "${1:-.}" ;;
-    status) cmd_status "${1:-.}" ;;
-    *) usage; exit 1 ;;
+    init)         cmd_init "${1:-.}" ;;
+    setup)        cmd_setup "${1:-.}" "${@:2}" ;;
+    discover)     cmd_discover "${1:-.}" "${2:-}" ;;
+    generate)     cmd_generate "${1:-.}" ;;
+    verify)       cmd_verify "${1:-.}" ;;
+    run)          cmd_run "${1:-.}" "${2:-}" ;;
+    orchestrate)  cmd_orchestrate "${1:-.}" "${2:-}" ;;
+    orch)         cmd_orchestrate "${1:-.}" "${2:-}" ;;
+    status)       cmd_status "${1:-.}" ;;
+    *)            usage; exit 1 ;;
   esac
 }
 

@@ -1,19 +1,41 @@
-# Copy to .devloop/config.sh and edit. This file is sourced by `dev-loop run`.
-# Everything here is optional — defaults shown.
+# Copy to .devloop/config.sh and edit. This file is sourced by `dev-loop run`
+# and `dev-loop orchestrate`. Everything here is optional — defaults shown.
+
+# =============================================================================
+# Linear mode (dev-loop run) — single maker/checker
+# =============================================================================
 
 # Non-interactive command that implements one task. Must accept the prompt
 # as $1 and edit files in the current directory. Swap this for any tool's
-# headless mode (opencode, aider, etc.) — the loop doesn't care which model
-# wrote the code.
+# headless mode (opencode, aider, etc.).
 # AGENT_CMD="claude -p --permission-mode acceptEdits"
 
 # Non-interactive command for the independent reviewer. Keep this a SEPARATE
-# process from AGENT_CMD so it never sees the maker's reasoning — only the
-# diff and the task. Point it at a different model if you want a harder
-# second opinion (e.g. --model opus while the maker uses sonnet).
+# process from AGENT_CMD so it never sees the maker's reasoning.
 # CHECKER_CMD="claude -p"
 
-# Hard stops — required reading before you trust this with a long task.
+# =============================================================================
+# Orchestrate mode (dev-loop orchestrate) — per-agent dispatch
+# =============================================================================
+
+# Each agent type gets its own command. You can point different agent types
+# at different models or tools. Leave any unset to fall back to AGENT_CMD.
+# All accept a prompt on stdin (or as $1) and edit files in the working dir.
+
+# AGENT_CMD_ARCHITECT="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_DESIGNER="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_IMPLEMENTER="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_TESTER="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_DEPLOYER="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_DOCUMENTER="claude -p --permission-mode acceptEdits"
+
+# The orchestrator mode uses CHECKER_CMD for the reviewer step (same as linear).
+# CHECKER_CMD="claude -p"
+
+# =============================================================================
+# Hard stops (both modes)
+# =============================================================================
+
 # MAX_ITERS=40
 # MAX_MINUTES=120
 # PER_TASK_MAX_RETRIES=4
