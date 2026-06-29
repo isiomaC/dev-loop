@@ -13,6 +13,7 @@ the state file, and the gate. All intelligence is delegated to whatever
 
 ## Table of Contents
 
+- [Prerequisites](#prerequisites)
 - [Install](#install)
 - [Full workflow](#full-workflow)
 - [Commands](#commands)
@@ -24,6 +25,7 @@ the state file, and the gate. All intelligence is delegated to whatever
   - [`run`](#dev-loop-run)
   - [`orchestrate`](#dev-loop-orchestrate)
   - [`status`](#dev-loop-status)
+- [gate.sh — the objective gate](#gatesh--the-objective-gate)
 - [Plan file format](#plan-file-format)
 - [Configuring coding agents](#configuring-coding-agents)
 - [The review loop](#the-review-loop)
@@ -31,6 +33,35 @@ the state file, and the gate. All intelligence is delegated to whatever
 - [Hard stops and budgets](#hard-stops-and-budgets)
 - [Design choices](#design-choices)
 - [Before you trust this](#before-you-trust-this)
+
+---
+
+## Prerequisites
+
+dev-loop is a bash script. It calls other CLI tools. Each tool must be
+**installed, on your PATH, AND authenticated** before dev-loop can use it.
+
+### Per-agent setup
+
+| Agent | Install | Authenticate | Verify |
+|---|---|---|---|
+| **Claude Code** | `npm i -g @anthropic-ai/claude-code` | `claude login` (OAuth) or `ANTHROPIC_API_KEY` | `claude -p "say hi"` |
+| **opencode** | `npm i -g opencode` | `opencode auth` or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | `opencode run "say hi"` |
+| **aider** | `pip install aider-chat` | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` env var | `aider --message "say hi" --yes` |
+| **GitHub Copilot** | Install Copilot extension | `gh auth login` + enable Copilot | Verify extension is active |
+| **Cursor** | Install Cursor app | Sign in via Cursor UI | Open Cursor CLI |
+| **Gemini CLI** | `npm i -g @google/gemini-cli` | `gcloud auth login` | `gemini "say hi"` |
+
+**Common patterns:**
+- Claude, opencode, aider all support `ANTHROPIC_API_KEY` environment variable
+- Most tools require an active login session before headless/non-interactive mode works
+- If `dev-loop setup` detects a tool but the tool errors on first run, the session likely isn't authenticated
+
+**Verify everything works before trusting the loop:**
+```bash
+claude -p "say hello"                    # or opencode run "say hello"
+echo $?                                  # should be 0
+```
 
 ---
 
@@ -53,7 +84,7 @@ dev-loop setup .         # choose coding agents (interactive)
                          # or: dev-loop setup . --agent opencode --checker claude
 
 dev-loop generate .      # ONE API call: architect reads source files,
-                         # populates AGENTS.md, CHECKLIST.md, config.sh
+                         # populates AGENTS.md, CHECKLIST.md, gate.sh, config.sh
                          # preserves existing config.sh choices from setup
 
 dev-loop verify .        # FREE: check checklist items against source docs
@@ -76,6 +107,13 @@ Or point at an external plan file anywhere:
 ```
 dev-loop run . ~/specs/feature.md
 dev-loop orchestrate . docs/build-plan.md
+```
+
+**Resume after a stop:**
+
+```
+git checkout devloop/<timestamp>
+dev-loop orchestrate . --continue    # stays on current branch, picks up at first unchecked item
 ```
 
 ---
@@ -109,7 +147,9 @@ Writes:
 - `.devloop/config.sh.example` — reference showing ALL detected agents
 
 Run again anytime to swap agents. Auto-detects the correct headless command
-for each tool (`claude -p`, `opencode run`, `aider --message`, etc.).
+for each tool (`claude -p`, `opencode run`, `aider --yes --no-auto-commits --message`, etc.).
+
+The detected tools must be **authenticated** before use (see [Prerequisites](#prerequisites)).
 
 ### `dev-loop discover`
 
@@ -132,17 +172,24 @@ first 10 lines of the agent's response so you can verify it's working.
 dev-loop generate .
 ```
 
-The architect:
-1. Reads all source files listed in `AGENTS.md`
-2. Rewrites `AGENTS.md` — fills tech stack, commands, directory structure
-3. Rewrites `CHECKLIST.md` — removes irrelevant phases, creates project-specific items
-4. Preserves existing `config.sh` if already set by `setup`; otherwise creates it
-5. Backs up existing files to `.bak` before overwriting
+The architect updates these files:
 
-The agent must support non-interactive file editing. Works best with
-`claude -p --permission-mode acceptEdits`. With `opencode run`, the agent
-reads the prompt and edits files — the generate output shows what was
-modified.
+| File | What gets populated |
+|---|---|
+| **AGENTS.md** | Fills all `[PLACEHOLDERS]` with real values: tech stack, test/lint/build commands, directory tree from source docs |
+| **CHECKLIST.md** | Removes irrelevant phases (e.g. Visual Design for a CLI tool). Creates project-specific phases and items from the actual source documents |
+| **gate.sh** | Writes the correct test/lint/build commands for the project (`pnpm test` instead of `npm test`, `cargo test` for Rust, etc.). **This is the most critical file — if gate.sh is wrong, nothing passes.** |
+| **config.sh** | Preserves existing values if already set by `setup`. If no config.sh exists, creates one with auto-detected agent defaults |
+
+Backups (`.bak` files) are created before overwriting.
+
+Verify it worked:
+```bash
+dev-loop verify .            # items should show [OK] not [NO SRC]
+cat .devloop/AGENTS.md       # no more [PLACEHOLDERS]
+bash .devloop/gate.sh        # must exit 0 for the project to work
+diff .devloop/gate.sh .devloop/gate.sh.bak  # see what changed
+```
 
 ### `dev-loop verify`
 
@@ -170,6 +217,7 @@ maker → gate → checker → commit or retry. Uses `AGENT_CMD` for all work.
 ```
 dev-loop run .                        # reads .devloop/SPEC.md
 dev-loop run . path/to/plan.md        # reads custom plan file
+dev-loop run . --continue             # resume on current devloop branch
 ```
 
 Reviewer expects: `VERDICT: APPROVE` or `VERDICT: REJECT`.
@@ -184,6 +232,13 @@ concurrently. Reviewer gates every item before it's checked off.
 dev-loop orchestrate .                # reads .devloop/CHECKLIST.md
 dev-loop orch .                       # short alias
 dev-loop orchestrate . path/to/plan.md
+dev-loop orchestrate . --continue     # resume on current devloop branch
+```
+
+Progress display shows real-time item completion:
+```
+[2/36] 0.3: packages/create-mcp-app [implementer]
+  ✓ packages/create-mcp-app  [3/36]
 ```
 
 Agents: `AGENT_CMD_ARCHITECT`, `AGENT_CMD_DESIGNER`, `AGENT_CMD_IMPLEMENTER`,
@@ -203,6 +258,67 @@ Shows task progress and recent state log.
 ```
 dev-loop status .
 ```
+
+---
+
+## gate.sh — the objective gate
+
+`gate.sh` is the single most important file in `.devloop/`. It is the only
+objective pass/fail signal. If it always exits 0, dev-loop is just an agent
+agreeing with itself.
+
+### How gate.sh gets populated
+
+| Stage | What happens |
+|---|---|
+| `dev-loop init` | Scaffolds a generic auto-detect template that tries `npm test`, `npm run lint`, `npm run build`, `npx tsc`, `make test`, `go test`, `pytest`, `ruff` |
+| `dev-loop generate` | The architect agent reads your source docs and rewrites gate.sh with the **correct project-specific commands** (e.g. `pnpm run lint` instead of `npm run lint`, `cargo test` for Rust, etc.) |
+| Manual edit | You should verify and tune gate.sh after generate. It must run your real test suite and exit 0 on a clean repo |
+
+### What gate.sh must do
+
+- Run the project's **actual test suite** (not a stub)
+- Run the project's **actual linter** (if configured)
+- Run the project's **actual type checker** (if configured)
+- Exit 0 on success, non-zero on failure
+- Print meaningful output on failure (so the agent can read it in STATE.md)
+
+### Example: pnpm monorepo with Turborepo
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+ran_something=0
+if [ -f pnpm-workspace.yaml ]; then
+  pnpm run lint 2>/dev/null    && ran_something=1
+  pnpm run typecheck 2>/dev/null && ran_something=1
+  pnpm run build 2>/dev/null   && ran_something=1
+fi
+[ "$ran_something" -eq 0 ] && echo "gate: nothing to run" >&2 && exit 1
+```
+
+### Example: Python project
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+ran_something=0
+if [ -f pyproject.toml ]; then
+  pytest -q 2>/dev/null  && ran_something=1
+  ruff check . 2>/dev/null && ran_something=1
+fi
+[ "$ran_something" -eq 0 ] && echo "gate: nothing to run" >&2 && exit 1
+```
+
+### Verify gate.sh works
+
+```bash
+bash .devloop/gate.sh   # must exit 0 before trusting the loop
+echo $?                  # should be 0
+```
+
+If gate.sh exits non-zero on a clean repo, **fix it before running dev-loop.**
+The loop will retry every item until the gate passes, burning API credits each time.
 
 ---
 
@@ -271,6 +387,11 @@ Users can sign up, log in, and reset their password.
 
 ## Configuring coding agents
 
+### Prerequisites
+
+Each agent must be **installed AND authenticated** before use. See the
+[Prerequisites](#prerequisites) section for per-agent setup instructions.
+
 ### `dev-loop setup` (recommended)
 
 ```
@@ -290,8 +411,22 @@ Reviewer (CHECKER_CMD): which agent reviews? [1]
 
 Or non-interactive: `dev-loop setup . --agent opencode --checker claude`
 
-Run again anytime to change. Also writes `config.sh.example` with all
-detected agents as reference.
+### Headless command reference
+
+dev-loop needs **non-interactive, headless** commands that accept a prompt
+and edit files in the current directory:
+
+| Agent | Headless command | Auth required |
+|---|---|---|
+| **Claude Code** | `claude -p --permission-mode acceptEdits` | `claude login` or `ANTHROPIC_API_KEY` |
+| **opencode** | `opencode run` | `opencode auth` or `ANTHROPIC_API_KEY` |
+| **aider** | `aider --yes --no-auto-commits --message` | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` |
+| **Gemini CLI** | `gemini -p` | `gcloud auth login` |
+| **codex** | `codex -p` | OpenAI API key |
+| **Custom** | Any CLI that edits files from a prompt | Tool-specific |
+
+These are the exact command strings `dev-loop setup` configures. You can
+edit `.devloop/config.sh` to change flags (add `--model opus`, etc.).
 
 ### Manual config
 
@@ -302,7 +437,7 @@ Three places, in order of precedence:
 
 ```bash
 # .devloop/config.sh — with claude
-AGENT_CMD="claude -p --permission-mode acceptEdits"
+AGENT_CMD="claude -p --permission-mode acceptEdits --model sonnet"
 CHECKER_CMD="claude -p --model opus"
 
 # With opencode
@@ -310,8 +445,8 @@ AGENT_CMD="opencode run"
 CHECKER_CMD="opencode run"
 
 # With aider
-AGENT_CMD="aider --yes --no-auto-commits --message"
-CHECKER_CMD="aider --yes --no-auto-commits --message"
+AGENT_CMD="aider --yes --no-auto-commits --message --model sonnet"
+CHECKER_CMD="aider --yes --no-auto-commits --message --model opus"
 
 # Mixed: opencode for code, claude for review
 AGENT_CMD_IMPLEMENTER="opencode run"
@@ -367,91 +502,80 @@ Every task goes through the same pipeline:
 your-project/
 ├── .devloop/                    # gitignored automatically
 │   ├── SPEC.md                  # Linear task list
-│   ├── SPEC.md.bak              # (auto) backup before generate overwrites
 │   ├── CHECKLIST.md             # Phase-based checklist
-│   ├── CHECKLIST.md.bak         # (auto) backup before generate overwrites
 │   ├── AGENTS.md                # Conventions + discovered source files
-│   ├── AGENTS.md.bak            # (auto) backup before generate overwrites
 │   ├── LOOP.md                  # Agent protocol (linear mode)
 │   ├── STATE.md                 # Append-only run log
-│   ├── gate.sh                  # Test/build/lint gate (EDIT THIS)
+│   ├── gate.sh                  # Test/build/lint gate (EDIT — critical)
+│   ├── gate.sh.bak              # Backup before generate overwrites
 │   ├── config.sh                # Active agent config
 │   ├── config.sh.example        # Reference with all detected agents
-│   ├── .escalated               # Tracks blocked/escalated tasks
-│   ├── agents/                  # 7 agent persona files (editable)
-│   └── dispatch/                # 7 task prompt templates
-└── .gitignore                   # .devloop/ auto-appended
+│   └── .escalated               # Tracks blocked/escalated tasks
+├── agents/                      # 7 agent persona files (editable)
+│   ├── architect.md
+│   ├── designer.md
+│   ├── implementer.md
+│   ├── tester.md
+│   ├── deployer.md
+│   ├── documenter.md
+│   └── reviewer.md
+└── dispatch/                    # 7 task prompt templates
+    ├── architect.md
+    ├── designer.md
+    ├── implementer.md
+    ├── tester.md
+    ├── deployer.md
+    ├── documenter.md
+    └── reviewer.md
 ```
 
 ### Core files — what each one does
 
-| File | Mode | Written by | Purpose |
-|---|---|---|---|
-| **SPEC.md** | `run` | You (+ `generate`) | Flat task list. Contains `- [ ]` checkboxes the loop works through. Can be an external file: `dev-loop run . my-plan.md`. |
-| **CHECKLIST.md** | `orchestrate` | You (+ `generate`) | Phased task list with agent assignments, scope, verify conditions per item. |
-| **AGENTS.md** | both | `init` + `discover` + `generate` | Read first by every dispatched agent. Contains tech stack, project commands, directory structure, code conventions, and the auto-discovered source file list (newest first = highest priority). `generate` fills all placeholders with real values from your source docs. |
-| **LOOP.md** | `run` | `init` (editable) | Protocol instructions for the agent in linear mode. Tells it: read SPEC.md, find first unchecked task, implement only that one, write to STATE.md, never commit. |
-| **STATE.md** | both | dev-loop (auto) | Append-only memory. Every iteration's maker output, gate results, checker verdict, and commit are logged here. When an agent starts iteration N, it reads STATE.md to know what happened in 1 through N-1 — so it fixes specific issues rather than starting blind. |
-| **gate.sh** | both | You (critical) | The only objective pass/fail signal. Must run your real test/build/lint. If it always exits 0, the loop is just an agent agreeing with itself. |
-| **config.sh** | both | `setup` (editable) | Active agent commands and budgets. Written by `setup`, sourced by every dev-loop command. `generate` preserves existing values from setup. |
-| **config.sh.example** | both | `setup` (auto) | Always shows ALL detected agents with correct headless commands as reference. |
+| File | Written by | Purpose |
+|---|---|---|
+| **SPEC.md** | You (+ `generate`) | Flat task list for `dev-loop run` |
+| **CHECKLIST.md** | You (+ `generate`) | Phased checklist for `dev-loop orchestrate` |
+| **AGENTS.md** | `init` + `discover` + `generate` | Project context every agent reads first |
+| **LOOP.md** | `init` (editable) | Protocol for the agent in linear mode |
+| **STATE.md** | dev-loop (auto) | Memory between iterations |
+| **gate.sh** | You (`generate` helps) | **Critical.** Real test/lint commands. Exit 0 = pass. |
+| **config.sh** | `setup` (editable) | Agent commands and budgets |
+| **config.sh.example** | `setup` (auto) | Reference of all detected agents |
 
 ### How files feed into each mode
 
 **Linear mode (`run`):**
 
 ```
-LOOP.md   ──→ Agent prompt (protocol)
+LOOP.md   ──→ Agent prompt (protocol + task + memory)
 SPEC.md   ──→ Agent prompt (full task list + current task)
-STATE.md  ──→ Agent prompt (memory from prior iterations)
+STATE.md  ──→ Agent prompt (prior iteration context)
 AGENTS.md ──→ Agent reads first for tech stack/conventions
-gate.sh   ──→ Runs after agent edits files
-STATE.md  ←── dev-loop logs maker output, gate result, checker verdict
+gate.sh   ──→ Runs after agent; exit 0 = pass
+STATE.md  ←── dev-loop logs agent output, gate, checker, commit
 SPEC.md   ←── dev-loop marks task [x] on approve
 ```
-
-Each iteration, the agent gets: LOOP.md + SPEC.md + current task + recent STATE.md tail. It implements ONE task, appends to STATE.md, and stops. dev-loop handles gating, reviewing, and committing.
 
 **Orchestrate mode (`orchestrate`):**
 
 ```
-AGENTS.md    ──→ Every agent reads first for project context
-CHECKLIST.md ──→ Dev-loop parses items: agent type, scope, verify conditions
+AGENTS.md          ──→ Every agent reads first
+CHECKLIST.md       ──→ Parsed for agent type, scope, verify conditions
 agents/<type>.md   ──→ Agent persona (who I am, how I work)
-dispatch/<type>.md ──→ Task prompt (what to build, filled with item specifics)
+dispatch/<type>.md ──→ Task prompt (what to build)
                         ↓
-                   Combined into one prompt → AGENT_CMD_<TYPE>
+                   Combined → AGENT_CMD_<TYPE> → edits files
                         ↓
-gate.sh      ──→ Runs after agent edits files
-agents/reviewer.md     ──→ Reviewer persona
-dispatch/reviewer.md   ──→ Reviewer task (diff + verify conditions)
+gate.sh            ──→ Runs after agent; exit 0 = pass
+agents/reviewer.md + dispatch/reviewer.md
                         ↓
-                   Combined → CHECKER_CMD
+                   Combined → CHECKER_CMD → PASS or FAIL
                         ↓
-STATE.md     ←── dev-loop logs agent output, gate, reviewer verdict, commit
-CHECKLIST.md ←── dev-loop marks item [x] on reviewer PASS
+STATE.md     ←── Logged automatically
+CHECKLIST.md ←── Marked [x] on PASS
 ```
 
-Orchestrate does NOT use LOOP.md or SPEC.md. It uses the structured CHECKLIST.md format where each item specifies which agent to dispatch. The agent gets its persona + a task-specific dispatch prompt filled with that item's details.
-
-### What `generate` updates
-
-`dev-loop generate` dispatches the architect agent to read all discovered source files and rewrite:
-
-| File | What generate does |
-|---|---|
-| **AGENTS.md** | Fills all `[PLACEHOLDERS]` with real values: `[PROJECT_TEST_COMMAND]` → `pnpm test`, `[Describe: language...]` → `TypeScript, Turborepo, pnpm workspaces`, fills actual directory tree from source docs |
-| **CHECKLIST.md** | Removes irrelevant phases (Visual Design for a CLI tool), creates project-specific phases and items derived from the actual source documents, sets appropriate agent types |
-| **config.sh** | Preserves existing values if already set by `setup`. If no config.sh exists, creates one with auto-detected agent defaults |
-
-Backups (`.bak` files) are created before overwriting.
-
-Verify it worked:
-```bash
-dev-loop verify .            # items should show [OK] not [NO SRC]
-cat .devloop/AGENTS.md       # no more [PLACEHOLDERS]
-diff .devloop/CHECKLIST.md .devloop/CHECKLIST.md.bak  # see what changed
-```
+Spec and LOOP are unused in orchestrate mode.
 
 ---
 
@@ -459,8 +583,8 @@ diff .devloop/CHECKLIST.md .devloop/CHECKLIST.md.bak  # see what changed
 
 | Mechanism | Default | What it does |
 |---|---|---|
-| `MAX_ITERS` | 40 | Stop after N loop iterations |
-| `MAX_MINUTES` | 120 | Stop after N minutes |
+| `MAX_ITERS` | 40 (run), 50 (orch) | Stop after N loop iterations |
+| `MAX_MINUTES` | 120 (run), 180 (orch) | Stop after N minutes |
 | `PER_TASK_MAX_RETRIES` | 4 | Escalate a task after N failed attempts |
 
 Set in `config.sh` or plan file `## Commands` section.
@@ -470,17 +594,17 @@ Set in `config.sh` or plan file `## Commands` section.
 ## Design choices
 
 - **Maker and checker are separate processes.** No self-grading.
-- **The gate is the only objective signal.** Fix `gate.sh` before trusting the loop.
+- **The gate is the only objective signal.** Fix `gate.sh` before trusting.
 - **STATE.md is the memory.** Fresh process every iteration; state survives.
 - **Escalation is a hard stop.** No skipping failed tasks.
-- **No push, no merge, no force.** Stops on a branch. You open the PR.
+- **Nothing irreversible unattended.** No push, no merge. Stops on a branch.
 
 ---
 
 ## Before you trust this
 
-- Read `gate.sh`. Auto-detect is a guess — make sure your tests actually run.
-- Set `MAX_ITERS` / `MAX_MINUTES` before paid API use.
-- Run `dev-loop verify .` before `orchestrate` to confirm checklist relevance.
-- Read every commit before merging. A loop you don't read is technical debt.
-- dev-loop never pushes or merges. It stops on a branch for human review.
+- **Verify authentication first.** Run `claude -p "hi"`, `opencode run "hi"`, etc. If these error out, dev-loop will fail on every task.
+- **Fix gate.sh.** Run `bash .devloop/gate.sh` — must exit 0 on a clean repo. This is the most common failure mode.
+- **Set budgets.** Configure `MAX_ITERS` / `MAX_MINUTES` before paid API use.
+- **Run verify first.** `dev-loop verify .` before `orchestrate` to confirm checklist relevance.
+- **Read every commit.** A loop you don't read is technical debt.
