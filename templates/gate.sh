@@ -43,3 +43,5 @@ if [ "$ran_something" -eq 0 ]; then
   echo "WARNING: gate.sh found nothing to run. Edit .devloop/gate.sh before trusting this loop." >&2
   exit 1
 fi
+
+exit 0

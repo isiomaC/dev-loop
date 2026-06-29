@@ -286,6 +286,7 @@ if [ -f pnpm-workspace.yaml ]; then
   pnpm run build --silent 2>/dev/null && ran_something=1
 fi
 [ "$ran_something" -eq 0 ] && echo "gate: nothing to run" >&2 && exit 1
+exit 0
 \`\`\`
 
 ### 4. .devloop/config.sh
