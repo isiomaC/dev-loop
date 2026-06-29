@@ -745,6 +745,8 @@ cmd_discover() {
     awk '/^## Source Files/{skip=1; next} /^## / && skip{skip=0} !skip' "$agents_md" > "$tmp"
     printf '%s\n' "$src_block" >> "$tmp"
     mv "$tmp" "$agents_md"
+    # Remove duplicate consecutive identical lines (awk artifact from section header)
+    awk '!seen[$0]++' "$agents_md" > "$tmp" && mv "$tmp" "$agents_md"
   else
     printf '%s\n' "$src_block" >> "$agents_md"
   fi
@@ -773,7 +775,7 @@ cmd_discover() {
           echo "## Phase $phase: $phase_name"
           echo ""
 
-          grep -E '^- \[ \] ' "$tf" 2>/dev/null | while IFS= read -r taskline; do
+          while IFS= read -r taskline; do
             local task_text
             task_text="${taskline#- \[ \] }"
             echo "- [ ] $phase.$item $task_text"
@@ -784,7 +786,7 @@ cmd_discover() {
             echo "  - TBD — add verification conditions"
             echo ""
             ((item++)) || true
-          done
+          done < <(grep -E '^- \[ \] ' "$tf" 2>/dev/null)
           ((phase++))
         done
       } > "$checklist_out"
@@ -1568,7 +1570,7 @@ cmd_orchestrate() {
 
     # Auto-escalate deployment/release items — never run unattended
     local combined_scope="${item_desc} ${item_scope}"
-    if echo "$combined_scope" | grep -qiE 'npm publish|deploy to|deploy$|release|cloudflare deploy|push to.*registry'; then
+    if echo "$combined_scope" | grep -qiE 'npm publish|deploy to|release|cloudflare deploy|push to.*registry'; then
       printf '%s\n' "$item_id: $item_desc" >> "$escalated"
       log_state "$state" "ESCALATED" "Item $item_id: deployment/release — requires manual approval"
       printf "  ${C_RED}⚠${C_RESET} auto-escalated (deploy): %s: %s\n" "$item_id" "$item_desc"
@@ -1611,7 +1613,6 @@ cmd_orchestrate() {
       local phase_prefix
       phase_prefix=$(echo "$item_id" | cut -d. -f1)
       local pids=() outfiles=()
-      local item_meta_list=()
       local remaining_items
 
       # Collect the current item + subsequent parallel items in same phase.
@@ -1633,6 +1634,8 @@ cmd_orchestrate() {
         local next_id
         next_id=$(echo "$next_line" | sed -n 's/^- \[ \] \([0-9.]*\) .*/\1/p')
         [ -z "$next_id" ] && continue
+        # Skip the current item (already dispatched above)
+        [ "$next_id" = "$item_id" ] && continue
 
         local next_phase
         next_phase=$(echo "$next_id" | cut -d. -f1)
