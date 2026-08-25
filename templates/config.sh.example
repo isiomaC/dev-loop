@@ -28,6 +28,7 @@
 # AGENT_CMD_TESTER="claude -p --permission-mode acceptEdits"
 # AGENT_CMD_DEPLOYER="claude -p --permission-mode acceptEdits"
 # AGENT_CMD_DOCUMENTER="claude -p --permission-mode acceptEdits"
+# AGENT_CMD_EXTRACTOR="claude -p"
 
 # The orchestrator mode uses CHECKER_CMD for the reviewer step (same as linear).
 # CHECKER_CMD="claude -p"
@@ -39,3 +40,9 @@
 # MAX_ITERS=40
 # MAX_MINUTES=120
 # PER_TASK_MAX_RETRIES=4
+
+# Graph mode
+# GRAPH_BATCH_SIZE=30
+# GRAPH_MAX_CONCURRENT=0
+# GRAPH_KB_INCLUDE_KNOWLEDGE=true
+# EXTRACTOR_MODE=separate

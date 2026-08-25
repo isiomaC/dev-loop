@@ -24,6 +24,8 @@ the state file, and the gate. All intelligence is delegated to whatever
   - [`verify`](#dev-loop-verify)
   - [`run`](#dev-loop-run)
   - [`orchestrate`](#dev-loop-orchestrate)
+  - [`graph`](#dev-loop-graph)
+  - [`kg`](#dev-loop-kg)
   - [`status`](#dev-loop-status)
 - [gate.sh — the objective gate](#gatesh--the-objective-gate)
 - [Plan file format](#plan-file-format)
@@ -254,6 +256,45 @@ documenter), `design:` (designer), `feat:` (implementer), `test:` (tester),
 ### `dev-loop status`
 
 Shows task progress and recent state log.
+
+When `.devloop/GRAPH.md` and `.devloop/kb/index.json` exist, status reports
+graph pending/ready, running, done, and escalated counts instead.
+
+### `dev-loop graph`
+
+Runs `.devloop/GRAPH.md` through the Go graph engine. Nodes become ready when
+all real `Depends:` edges are done; overlapping `Locks:` serialize otherwise
+independent nodes. `Reads:` names the only run-scoped KB values included in a
+node prompt, and `Writes:` produces `.devloop/kb/<key>.json`.
+
+```bash
+dev-loop graph .
+dev-loop graph . docs/custom-GRAPH.md
+dev-loop graph . --continue
+dev-loop graph plan .
+```
+
+Fan-ins larger than `GRAPH_BATCH_SIZE` (30 by default) are rewritten through
+synthetic summary nodes. Failed dependencies block fan-in rather than allowing
+partial consolidation. The shell CLI builds a self-contained
+`bin/dev-loop-graph-go` on first use; `make build` builds it explicitly.
+
+### `dev-loop kg`
+
+Approved graph nodes can feed the persistent append-only knowledge graph at
+`.devloop/knowledge/{entities,relations}.jsonl`. File facts are included in
+future prompts only while their `file_sha` matches the current file.
+
+```bash
+dev-loop kg show .
+dev-loop kg query routes/auth.py . --depth 2
+dev-loop kg compact .
+```
+
+Compaction writes a folded snapshot without deleting the JSONL audit trail.
+Configure extraction with `AGENT_CMD_EXTRACTOR` and
+`EXTRACTOR_MODE=separate|inline`; separate mode expects JSON containing
+`entities` and `relations` arrays.
 
 ```
 dev-loop status .
