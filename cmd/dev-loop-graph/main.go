@@ -18,6 +18,7 @@ import (
 
 type config struct {
 	Batch, Max, Retries int
+	Iters, Minutes      int
 	Include             bool
 	Extractor           string
 	Commands            map[string]string
@@ -31,7 +32,7 @@ func envInt(k string, d int) int {
 	return d
 }
 func loadConfig(root string, cmds map[string]string) config {
-	c := config{Batch: envInt("GRAPH_BATCH_SIZE", 30), Max: envInt("GRAPH_MAX_CONCURRENT", 0), Retries: envInt("PER_TASK_MAX_RETRIES", 4), Include: os.Getenv("GRAPH_KB_INCLUDE_KNOWLEDGE") != "false", Extractor: os.Getenv("EXTRACTOR_MODE"), Commands: map[string]string{}}
+	c := config{Batch: envInt("GRAPH_BATCH_SIZE", 30), Max: envInt("GRAPH_MAX_CONCURRENT", 0), Retries: envInt("PER_TASK_MAX_RETRIES", 4), Iters: envInt("MAX_ITERS", 40), Minutes: envInt("MAX_MINUTES", 120), Include: os.Getenv("GRAPH_KB_INCLUDE_KNOWLEDGE") != "false", Extractor: os.Getenv("EXTRACTOR_MODE"), Commands: map[string]string{}}
 	if c.Extractor == "" {
 		c.Extractor = "separate"
 	}
@@ -61,6 +62,12 @@ func loadConfig(root string, cmds map[string]string) config {
 		if v := c.Commands["PER_TASK_MAX_RETRIES"]; v != "" {
 			c.Retries, _ = strconv.Atoi(v)
 		}
+		if v := c.Commands["MAX_ITERS"]; v != "" {
+			c.Iters, _ = strconv.Atoi(v)
+		}
+		if v := c.Commands["MAX_MINUTES"]; v != "" {
+			c.Minutes, _ = strconv.Atoi(v)
+		}
 		if v := c.Commands["GRAPH_KB_INCLUDE_KNOWLEDGE"]; v != "" {
 			c.Include = v != "false"
 		}
@@ -69,6 +76,16 @@ func loadConfig(root string, cmds map[string]string) config {
 		}
 	}
 	return c
+}
+
+func budgetError(c config, iter int, started time.Time) error {
+	if c.Iters > 0 && iter > c.Iters {
+		return fmt.Errorf("MAX_ITERS exceeded (%d)", c.Iters)
+	}
+	if c.Minutes > 0 && time.Since(started) >= time.Duration(c.Minutes)*time.Minute {
+		return fmt.Errorf("MAX_MINUTES exceeded (%d)", c.Minutes)
+	}
+	return nil
 }
 func command(c config, key string) string {
 	if v := c.Commands[key]; v != "" {
@@ -214,7 +231,13 @@ func graphRun(root, plan string) error {
 		}
 	}
 	attempts := map[string]int{}
+	started := time.Now()
+	iter := 0
 	for {
+		iter++
+		if err := budgetError(c, iter, started); err != nil {
+			return err
+		}
 		ready, blocked := graph.Ready(g, status, nil, c.Max)
 		for id, dep := range blocked {
 			fmt.Printf("WARNING: %s blocked — %s did not complete\n", id, dep)
@@ -275,10 +298,25 @@ func status(root string) error {
 		return e
 	}
 	counts := map[graph.Status]int{}
+	ready, blocked := 0, 0
 	for _, n := range idx.Nodes {
 		counts[n.Status]++
+		if n.Status == graph.Pending {
+			isReady := true
+			for _, dep := range n.Depends {
+				if idx.Nodes[dep].Status != graph.Done {
+					isReady = false
+					break
+				}
+			}
+			if isReady {
+				ready++
+			} else {
+				blocked++
+			}
+		}
 	}
-	fmt.Printf("Graph: %d ready/pending, %d running, %d done, %d escalated\n", counts[graph.Pending], counts[graph.Running], counts[graph.Done], counts[graph.Escalated])
+	fmt.Printf("Graph: %d ready, %d running, %d blocked-on-dependency, %d done, %d escalated\n", ready, counts[graph.Running], blocked, counts[graph.Done], counts[graph.Escalated])
 	return nil
 }
 func kgCmd(root string, args []string) error {
@@ -368,7 +406,10 @@ func main() {
 			e = plan(root)
 		} else {
 			p := ""
-			if len(os.Args) > 3 && os.Args[3] != "--continue" {
+			if len(os.Args) > 3 && os.Args[3] == "--continue" {
+				kg := graph.NewKnowledge(filepath.Join(root, ".devloop", "knowledge"), root)
+				_, _ = kg.Compact()
+			} else if len(os.Args) > 3 {
 				p = os.Args[3]
 			}
 			e = graphRun(root, p)
