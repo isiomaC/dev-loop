@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # dev-loop — a tool/model-agnostic spec-to-shipped-change loop.
 #
-# Two modes:
+# Three modes:
 #   run         — linear maker/checker loop against SPEC.md (one agent for everything)
 #   orchestrate — phase-based dispatch against CHECKLIST.md (specialized agents per task)
+#   graph       — dependency-driven dispatch backed by a Go graph engine
 #
 # Drives configured CLI commands (claude, opencode, aider, etc.), gates each attempt
 # against the repo's own tests/build/lint, then sends the diff to a separate
@@ -41,6 +42,9 @@ Usage:
   dev-loop run [target-dir] [plan.md]          Linear loop — reads SPEC.md (or user-specified plan)
   dev-loop orchestrate [target-dir] [plan.md]  Orchestrated dispatch — reads CHECKLIST.md (or user plan)
   dev-loop orch [target-dir] [plan.md]         Short alias for orchestrate
+  dev-loop graph [target-dir] [plan.md]        Dependency graph dispatch — reads GRAPH.md
+  dev-loop graph plan [target-dir]             Generate GRAPH.md with one architect call
+  dev-loop kg <show|query|compact> [target-dir] Persistent knowledge graph tools
   dev-loop status [target-dir]                 Show task progress and recent state
 
 The optional plan.md replaces .devloop/SPEC.md or .devloop/CHECKLIST.md.
@@ -59,7 +63,7 @@ cmd_init() {
   local target="${1:-.}"
   mkdir -p "$target/.devloop" "$target/.devloop/dispatch" "$target/.devloop/agents"
   local f
-  for f in LOOP.md SPEC.md STATE.md gate.sh config.sh.example CHECKLIST.md AGENTS.md; do
+  for f in LOOP.md SPEC.md STATE.md gate.sh config.sh.example CHECKLIST.md GRAPH.md AGENTS.md; do
     if [ -e "$target/.devloop/$f" ]; then
       echo "skip (exists): .devloop/$f"
     else
@@ -940,6 +944,9 @@ cmd_verify() {
 cmd_status() {
   local target="${1:-.}"
   require_devloop_dir "$target"
+  if [ -f "$target/.devloop/GRAPH.md" ] && [ -f "$target/.devloop/kb/index.json" ]; then
+    exec_graph_core status "$target"
+  fi
   local file total done_n esc_n
   if [ -f "$target/.devloop/CHECKLIST.md" ]; then
     file="$target/.devloop/CHECKLIST.md"
@@ -953,6 +960,19 @@ cmd_status() {
   echo
   echo "--- recent STATE.md ---"
   tail -n 40 "$target/.devloop/STATE.md"
+}
+
+exec_graph_core() {
+  local core="$SCRIPT_DIR/dev-loop-graph-go"
+  if [ ! -x "$core" ]; then
+    echo "Building Go graph core..." >&2
+    GOCACHE="${TMPDIR:-/tmp}/dev-loop-go-cache" go build -o "$core" "$SCRIPT_DIR/../cmd/dev-loop-graph" || {
+      echo "ERROR: Go graph core is not built and 'go build' failed." >&2
+      echo "Run 'make build' from the dev-loop repository." >&2
+      exit 1
+    }
+  fi
+  "$core" "$@"
 }
 
 # ── conventional commit type ──────────────────────────────────────────────────
@@ -1796,6 +1816,15 @@ main() {
     run)          cmd_run "${1:-.}" "${2:-}" ;;
     orchestrate)  cmd_orchestrate "${1:-.}" "${2:-}" ;;
     orch)         cmd_orchestrate "${1:-.}" "${2:-}" ;;
+    graph)
+      if [ "${1:-}" = "plan" ]; then exec_graph_core graph "${2:-.}" plan
+      else exec_graph_core graph "${1:-.}" "${2:-}"
+      fi ;;
+    kg)
+      local kg_sub="${1:-}" kg_target="${2:-.}"
+      if [ "$kg_sub" = "query" ]; then exec_graph_core kg "${3:-.}" query "${2:-}" "${@:4}"
+      else exec_graph_core kg "$kg_target" "$kg_sub" "${@:3}"
+      fi ;;
     status)       cmd_status "${1:-.}" ;;
     *)            usage; exit 1 ;;
   esac
