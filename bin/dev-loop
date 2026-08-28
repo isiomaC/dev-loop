@@ -944,8 +944,9 @@ cmd_verify() {
 cmd_status() {
   local target="${1:-.}"
   require_devloop_dir "$target"
-  if [ -f "$target/.devloop/GRAPH.md" ] && [ -f "$target/.devloop/kb/index.json" ]; then
+  if [ -f "$target/.devloop/kb/index.json" ]; then
     exec_graph_core status "$target"
+    return
   fi
   local file total done_n esc_n
   if [ -f "$target/.devloop/CHECKLIST.md" ]; then
@@ -1818,7 +1819,7 @@ main() {
     orch)         cmd_orchestrate "${1:-.}" "${2:-}" ;;
     graph)
       if [ "${1:-}" = "plan" ]; then exec_graph_core graph "${2:-.}" plan
-      else exec_graph_core graph "${1:-.}" "${2:-}"
+      else exec_graph_core graph "${1:-.}" "${@:2}"
       fi ;;
     kg)
       local kg_sub="${1:-}" kg_target="${2:-.}"

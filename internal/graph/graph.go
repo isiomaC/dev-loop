@@ -137,7 +137,7 @@ func Parse(r io.Reader) (*Graph, error) {
 	}
 	ids := map[string]bool{}
 	for _, n := range g.Nodes {
-		if n.ID == "" || ids[n.ID] {
+		if n.ID == "" || ids[n.ID] || !safeToken(n.ID) {
 			return nil, fmt.Errorf("duplicate/empty node %q", n.ID)
 		}
 		ids[n.ID] = true
@@ -151,11 +151,38 @@ func Parse(r io.Reader) (*Graph, error) {
 				return nil, fmt.Errorf("node %s depends on unknown node %s", n.ID, d)
 			}
 		}
+		allowed := map[string]bool{}
+		for _, d := range n.Depends {
+			for _, key := range g.ByID(d).Writes {
+				allowed[key] = true
+			}
+		}
+		for _, key := range n.Reads {
+			if !allowed[key] {
+				return nil, fmt.Errorf("node %s Reads key %s not written by direct dependencies", n.ID, key)
+			}
+		}
+		for _, key := range append(append([]string{}, n.Reads...), n.Writes...) {
+			if !safeToken(key) {
+				return nil, fmt.Errorf("node %s has unsafe kb key %s", n.ID, key)
+			}
+		}
 	}
 	if err := validateAcyclic(g); err != nil {
 		return nil, err
 	}
 	return g, nil
+}
+func safeToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 func validateAcyclic(g *Graph) error {
 	state := map[string]int{}
@@ -247,6 +274,10 @@ func Layer(g *Graph, size int) {
 			continue
 		}
 		deps := append([]string(nil), n.Depends...)
+		declared := map[string]bool{}
+		for _, key := range n.Reads {
+			declared[key] = true
+		}
 		n.Depends = nil
 		n.Reads = nil
 		for i := 0; i < len(deps); i += size {
@@ -260,7 +291,11 @@ func Layer(g *Graph, size int) {
 			reads := []string{}
 			for _, d := range deps[i:end] {
 				if dn := g.ByID(d); dn != nil {
-					reads = append(reads, dn.Writes...)
+					for _, key := range dn.Writes {
+						if declared[key] {
+							reads = append(reads, key)
+						}
+					}
 				}
 			}
 			g.Nodes = append(g.Nodes, &Node{ID: id, Agent: "documenter", Scope: "Summarize upstream graph outputs for layered fan-in", Depends: deps[i:end], Reads: reads, Writes: []string{key}, Synthetic: true})
@@ -277,7 +312,9 @@ type IndexNode struct {
 	Writes  []string `json:"writes,omitempty"`
 }
 type Index struct {
-	Nodes map[string]IndexNode `json:"nodes"`
+	Nodes    map[string]IndexNode `json:"nodes"`
+	PlanHash string               `json:"plan_hash"`
+	PlanPath string               `json:"plan_path"`
 }
 type Entry struct {
 	NodeID        string   `json:"node_id"`
@@ -310,7 +347,10 @@ func writeJSON(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 func (k *KB) Init(g *Graph) error {
-	idx := Index{Nodes: map[string]IndexNode{}}
+	return k.InitPlan(g, "", "")
+}
+func (k *KB) InitPlan(g *Graph, hash, path string) error {
+	idx := Index{Nodes: map[string]IndexNode{}, PlanHash: hash, PlanPath: path}
 	for _, n := range g.Nodes {
 		s := Pending
 		if n.Done {
@@ -319,6 +359,42 @@ func (k *KB) Init(g *Graph) error {
 		idx.Nodes[n.ID] = IndexNode{Status: s, Depends: n.Depends, Reads: n.Reads, Writes: n.Writes}
 	}
 	return writeJSON(filepath.Join(k.Dir, "index.json"), idx)
+}
+func (k *KB) Resume(g *Graph, hash, path string) (Index, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	matches, _ := filepath.Glob(filepath.Join(k.Dir, "*.tmp"))
+	for _, p := range matches {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return Index{}, err
+		}
+	}
+	idx, err := k.Load()
+	if err != nil {
+		return idx, err
+	}
+	if idx.PlanHash != hash || idx.PlanPath != path {
+		return idx, fmt.Errorf("cannot continue: graph plan identity changed")
+	}
+	if len(idx.Nodes) != len(g.Nodes) {
+		return idx, fmt.Errorf("cannot continue: persisted graph shape changed")
+	}
+	for _, n := range g.Nodes {
+		v, ok := idx.Nodes[n.ID]
+		if !ok || strings.Join(v.Depends, "\x00") != strings.Join(n.Depends, "\x00") || strings.Join(v.Reads, "\x00") != strings.Join(n.Reads, "\x00") || strings.Join(v.Writes, "\x00") != strings.Join(n.Writes, "\x00") {
+			return idx, fmt.Errorf("cannot continue: persisted graph shape changed at %s", n.ID)
+		}
+	}
+	for id, v := range idx.Nodes {
+		if v.Status == Running {
+			v.Status = Pending
+			idx.Nodes[id] = v
+		}
+	}
+	if err = k.Save(idx); err != nil {
+		return idx, err
+	}
+	return idx, nil
 }
 func (k *KB) Load() (Index, error) {
 	var x Index
@@ -330,6 +406,21 @@ func (k *KB) Load() (Index, error) {
 	return x, e
 }
 func (k *KB) Save(x Index) error { return writeJSON(filepath.Join(k.Dir, "index.json"), x) }
+func (k *KB) SetStatus(id string, status Status) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	idx, err := k.Load()
+	if err != nil {
+		return err
+	}
+	v, ok := idx.Nodes[id]
+	if !ok {
+		return fmt.Errorf("unknown index node %s", id)
+	}
+	v.Status = status
+	idx.Nodes[id] = v
+	return k.Save(idx)
+}
 func (k *KB) Complete(n *Node, e Entry) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -377,7 +468,10 @@ type Relation struct {
 	RunID      string `json:"run_id,omitempty"`
 	At         string `json:"at"`
 }
-type Knowledge struct{ Dir, Root string }
+type Knowledge struct {
+	Dir, Root string
+	mu        sync.Mutex
+}
 
 func NewKnowledge(d, root string) *Knowledge { return &Knowledge{Dir: d, Root: root} }
 func appendJSONL(path string, vals any) error {
@@ -392,6 +486,11 @@ func appendJSONL(path string, vals any) error {
 	return json.NewEncoder(f).Encode(vals)
 }
 func (k *Knowledge) AppendEntities(es []Entity) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.appendEntities(es)
+}
+func (k *Knowledge) appendEntities(es []Entity) error {
 	for _, e := range es {
 		if err := appendJSONL(filepath.Join(k.Dir, "entities.jsonl"), e); err != nil {
 			return err
@@ -400,10 +499,71 @@ func (k *Knowledge) AppendEntities(es []Entity) error {
 	return nil
 }
 func (k *Knowledge) AppendRelations(rs []Relation) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.appendRelations(rs)
+}
+func (k *Knowledge) appendRelations(rs []Relation) error {
 	for _, r := range rs {
 		if err := appendJSONL(filepath.Join(k.Dir, "relations.jsonl"), r); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+func (k *Knowledge) AppendBatch(es []Entity, rs []Relation) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var eb, rb strings.Builder
+	for _, e := range es {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		eb.Write(b)
+		eb.WriteByte('\n')
+	}
+	for _, r := range rs {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		rb.Write(b)
+		rb.WriteByte('\n')
+	}
+	if err := os.MkdirAll(k.Dir, 0755); err != nil {
+		return err
+	}
+	ep := filepath.Join(k.Dir, "entities.jsonl")
+	rp := filepath.Join(k.Dir, "relations.jsonl")
+	ef, err := os.OpenFile(ep, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer ef.Close()
+	rf, err := os.OpenFile(rp, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer rf.Close()
+	ei, _ := ef.Stat()
+	ri, _ := rf.Stat()
+	rollback := func() { _ = ef.Truncate(ei.Size()); _ = rf.Truncate(ri.Size()) }
+	if _, err = ef.WriteString(eb.String()); err != nil {
+		rollback()
+		return err
+	}
+	if _, err = rf.WriteString(rb.String()); err != nil {
+		rollback()
+		return err
+	}
+	if err = ef.Sync(); err != nil {
+		rollback()
+		return err
+	}
+	if err = rf.Sync(); err != nil {
+		rollback()
+		return err
 	}
 	return nil
 }
@@ -440,35 +600,40 @@ func (k *Knowledge) CurrentEntities(includeStale bool) ([]Entity, error) {
 	if e != nil {
 		return nil, e
 	}
-	latest := map[string]Entity{}
+	type factVersion struct {
+		entity Entity
+		key    string
+		value  any
+	}
+	latest := map[string]factVersion{}
 	for _, x := range es {
-		for key := range x.Facts {
+		for key, value := range x.Facts {
 			k2 := x.ID + "\x00" + key
-			if old, ok := latest[k2]; !ok || x.At >= old.At {
-				latest[k2] = x
+			if old, ok := latest[k2]; !ok || x.At >= old.entity.At {
+				latest[k2] = factVersion{entity: x, key: key, value: value}
 			}
 		}
 	}
-	byID := map[string]Entity{}
-	for _, x := range latest {
+	grouped := map[string]Entity{}
+	for _, fv := range latest {
+		x := fv.entity
 		if x.Type == "file" && x.FileSHA != "" && !includeStale {
 			sha, e := FileSHA(filepath.Join(k.Root, x.ID))
 			if e != nil || sha != x.FileSHA {
 				continue
 			}
 		}
-		cur := byID[x.ID]
+		groupKey := x.ID + "\x00" + x.FileSHA + "\x00" + x.SourceNode + "\x00" + x.RunID + "\x00" + x.At
+		cur := grouped[groupKey]
 		if cur.ID == "" {
 			cur = x
 			cur.Facts = map[string]any{}
 		}
-		for key, v := range x.Facts {
-			cur.Facts[key] = v
-		}
-		byID[x.ID] = cur
+		cur.Facts[fv.key] = fv.value
+		grouped[groupKey] = cur
 	}
-	out := make([]Entity, 0, len(byID))
-	for _, x := range byID {
+	out := make([]Entity, 0, len(grouped))
+	for _, x := range grouped {
 		out = append(out, x)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
