@@ -61,6 +61,14 @@ cat > "$repo/.devloop/GRAPH.md" <<'EOF'
   **Scope:** auth
   **Depends:** []
   **Writes:** [auth.audit]
+- [ ] audit
+  **Agent:** tester
+  **Scope:** audit
+  **Depends:** []
+- [ ] audit_routes
+  **Agent:** tester
+  **Scope:** audit-routes
+  **Depends:** []
 - [ ] summary
   **Agent:** documenter
   **Scope:** summary
@@ -70,7 +78,10 @@ cat > "$repo/.devloop/GRAPH.md" <<'EOF'
 EOF
 "$ROOT/bin/dev-loop-graph-go" graph "$repo"
 grep -q '"status": "done"' "$repo/.devloop/kb/index.json"
-test "$(grep -c '^- \[x\]' "$repo/.devloop/GRAPH.md")" -eq 3
+test "$(grep -c '^- \[x\]' "$repo/.devloop/GRAPH.md")" -eq 5
+# Prefix ids must not cross-check: both end checked, plan intact.
+grep -q '^- \[x\] audit$' "$repo/.devloop/GRAPH.md"
+grep -q '^- \[x\] audit_routes$' "$repo/.devloop/GRAPH.md"
 test -s "$repo/.devloop/knowledge/entities.jsonl"
 "$ROOT/bin/dev-loop-graph-go" kg "$repo" show | grep -q 'reviewed'
 printf 'changed outside dev-loop\n' > "$repo/routes.txt"
@@ -106,12 +117,13 @@ grep -q 'fanin blocked — bad did not complete' <<<"$output"
 
 repo="$TMP/batched"
 make_repo "$repo"
+# No MAX_ITERS/MAX_MINUTES overrides: the 80-node graph must complete under
+# the default budgets because MAX_ITERS counts dispatch rounds, not results.
 cat > "$repo/.devloop/config.sh" <<EOF
 AGENT_CMD="$FAKE"
 CHECKER_CMD="$FAKE"
 EXTRACTOR_MODE=inline
 GRAPH_BATCH_SIZE=30
-MAX_ITERS=200
 EOF
 {
   echo '## Nodes'
@@ -236,5 +248,153 @@ grep -q '"status": "done"' "$repo/.devloop/kb/index.json"
 status_output=$("$ROOT/bin/dev-loop" status "$repo")
 grep -q "Graph plan: $custom" <<<"$status_output"
 ! grep -q '^Tasks:' <<<"$status_output"
+
+# Two lockless roots writing the same file: one applies, the other retries
+# and escalates, while an unrelated node still completes.
+CONFLICT="$TMP/conflict-agent"
+cat > "$CONFLICT" <<'EOF'
+#!/usr/bin/env bash
+input=$(cat)
+if [[ "$input" == *"Reply Status: PASS"* ]]; then echo 'Status: PASS'; exit 0; fi
+if [[ "$input" == *"Emit JSON only"* ]]; then echo '{"entities":[],"relations":[]}'; exit 0; fi
+scope=$(sed -n 's/^Scope: //p' <<<"$input" | head -1)
+case "$scope" in
+  a) echo a > conflict.txt;;
+  b) echo b > conflict.txt;;
+  c) echo c > c.txt;;
+esac
+echo "summary $scope"
+EOF
+chmod +x "$CONFLICT"
+repo="$TMP/conflict"
+make_repo "$repo"
+cat > "$repo/.devloop/config.sh" <<EOF
+AGENT_CMD="$CONFLICT"
+CHECKER_CMD="$CONFLICT"
+EXTRACTOR_MODE=inline
+PER_TASK_MAX_RETRIES=1
+EOF
+cat > "$repo/.devloop/GRAPH.md" <<'EOF'
+## Nodes
+- [ ] a
+  **Agent:** tester
+  **Scope:** a
+  **Depends:** []
+  **Writes:** [a.out]
+- [ ] b
+  **Agent:** tester
+  **Scope:** b
+  **Depends:** []
+  **Writes:** [b.out]
+- [ ] c
+  **Agent:** tester
+  **Scope:** c
+  **Depends:** []
+  **Writes:** [c.out]
+EOF
+conflict_output=$({ "$ROOT/bin/dev-loop-graph-go" graph "$repo"; } 2>&1 || true)
+grep -q 'escalated' <<<"$conflict_output"
+test -f "$repo/conflict.txt"
+test -f "$repo/c.txt"
+grep -q '"c": {' "$repo/.devloop/kb/index.json"
+grep -q '"status": "pass"' "$repo/.devloop/kb/c.out.json"
+# Exactly one of the conflicting pair applied; the other escalated; the
+# independent node c completed on schedule.
+test "$(grep -c '"status": "done"' "$repo/.devloop/kb/index.json")" -eq 2
+test "$(grep -c '"status": "escalated"' "$repo/.devloop/kb/index.json")" -eq 1
+
+# graph plan must exit nonzero when the architect does not create GRAPH.md,
+# and succeed when it does.
+PLAN_FAIL="$TMP/plan-fail-agent"
+cat > "$PLAN_FAIL" <<'EOF'
+#!/usr/bin/env bash
+echo 'I did not write GRAPH.md'
+EOF
+chmod +x "$PLAN_FAIL"
+repo="$TMP/plan-fail"
+make_repo "$repo"
+cat > "$repo/.devloop/config.sh" <<EOF
+AGENT_CMD_ARCHITECT="$PLAN_FAIL"
+EOF
+if "$ROOT/bin/dev-loop-graph-go" graph "$repo" plan >/dev/null 2>&1; then
+  echo 'expected plan failure when GRAPH.md is not created' >&2
+  exit 1
+fi
+PLAN_OK="$TMP/plan-ok-agent"
+cat > "$PLAN_OK" <<'EOF'
+#!/usr/bin/env bash
+cat > .devloop/GRAPH.md <<'GRAPH'
+## Nodes
+- [ ] ok
+  **Agent:** tester
+  **Scope:** ok
+  **Depends:** []
+GRAPH
+echo 'wrote GRAPH.md'
+EOF
+chmod +x "$PLAN_OK"
+repo="$TMP/plan-ok"
+make_repo "$repo"
+cat > "$repo/.devloop/config.sh" <<EOF
+AGENT_CMD_ARCHITECT="$PLAN_OK"
+EOF
+plan_out=$("$ROOT/bin/dev-loop-graph-go" graph "$repo" plan)
+grep -q 'wrote GRAPH.md' <<<"$plan_out"
+test -s "$repo/.devloop/GRAPH.md"
+
+# A pre-checked node with declared writes but no kb artifacts is a trap: it
+# must run for real instead of being trusted as done without artifacts.
+repo="$TMP/prechecked"
+make_repo "$repo"
+cat > "$repo/.devloop/config.sh" <<EOF
+AGENT_CMD="$FAKE"
+CHECKER_CMD="$FAKE"
+EXTRACTOR_MODE=inline
+EOF
+cat > "$repo/.devloop/GRAPH.md" <<'EOF'
+## Nodes
+- [x] seed
+  **Agent:** tester
+  **Scope:** routes
+  **Depends:** []
+  **Writes:** [seed.out]
+EOF
+"$ROOT/bin/dev-loop-graph-go" graph "$repo"
+grep -q '"status": "pass"' "$repo/.devloop/kb/seed.out.json"
+grep -q '"seed": {' "$repo/.devloop/kb/index.json"
+grep -q '"status": "done"' "$repo/.devloop/kb/index.json"
+test -f "$repo/routes.txt"
+
+# Crash between git apply and kb.Complete: --continue must finish the node
+# from the saved patch instead of re-dispatching (which would die on
+# "already exists in index").
+repo="$TMP/crash-resume"
+make_repo "$repo"
+cat > "$repo/.devloop/config.sh" <<EOF
+AGENT_CMD="$FAKE"
+CHECKER_CMD="$FAKE"
+EXTRACTOR_MODE=inline
+EOF
+cat > "$repo/.devloop/GRAPH.md" <<'EOF'
+## Nodes
+- [ ] one
+  **Agent:** tester
+  **Scope:** routes
+  **Depends:** []
+  **Writes:** [one.out]
+EOF
+"$ROOT/bin/dev-loop-graph-go" graph "$repo"
+# Simulate the crash: undo the commit but keep the patch staged, and leave
+# the node in the persisted integrating state with its saved patch.
+git -C "$repo" reset --soft HEAD~1
+git -C "$repo" add routes.txt
+git -C "$repo" diff --cached --binary > "$repo/.devloop/kb/one.patch"
+printf '["routes.txt"]\n' > "$repo/.devloop/kb/one.files.json"
+perl -0pi -e 's/"status": "done"/"status": "integrating"/' "$repo/.devloop/kb/index.json"
+"$ROOT/bin/dev-loop-graph-go" graph "$repo" --continue
+grep -q '"status": "done"' "$repo/.devloop/kb/index.json"
+grep -q 'resumed after crash' "$repo/.devloop/kb/one.out.json"
+git -C "$repo" diff --cached --quiet
+grep -q '^- \[x\] one$' "$repo/.devloop/GRAPH.md"
 
 echo 'integration: PASS'

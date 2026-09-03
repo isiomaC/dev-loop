@@ -18,10 +18,11 @@ import (
 type Status string
 
 const (
-	Pending   Status = "pending"
-	Running   Status = "running"
-	Done      Status = "done"
-	Escalated Status = "escalated"
+	Pending     Status = "pending"
+	Running     Status = "running"
+	Integrating Status = "integrating"
+	Done        Status = "done"
+	Escalated   Status = "escalated"
 )
 
 type Node struct {
@@ -353,12 +354,24 @@ func (k *KB) InitPlan(g *Graph, hash, path string) error {
 	idx := Index{Nodes: map[string]IndexNode{}, PlanHash: hash, PlanPath: path}
 	for _, n := range g.Nodes {
 		s := Pending
-		if n.Done {
+		if n.Done && k.hasArtifacts(n) {
 			s = Done
 		}
 		idx.Nodes[n.ID] = IndexNode{Status: s, Depends: n.Depends, Reads: n.Reads, Writes: n.Writes}
 	}
 	return writeJSON(filepath.Join(k.Dir, "index.json"), idx)
+}
+
+// hasArtifacts reports whether the kb holds stored outputs for every one of
+// the node's declared Writes keys. A node with no declared Writes produces no
+// reusable output and is considered satisfied without artifacts.
+func (k *KB) hasArtifacts(n *Node) bool {
+	for _, key := range n.Writes {
+		if _, err := os.Stat(KeyPath(k.Dir, key)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 func (k *KB) Resume(g *Graph, hash, path string) (Index, error) {
 	k.mu.Lock()
@@ -389,6 +402,20 @@ func (k *KB) Resume(g *Graph, hash, path string) (Index, error) {
 		if v.Status == Running {
 			v.Status = Pending
 			idx.Nodes[id] = v
+		}
+	}
+	// Pre-checked nodes persisted as done by an older run but with no kb
+	// artifacts would starve their dependents; reset them so they actually
+	// run. Integrating nodes are left alone: the caller finishes them from
+	// their saved patch instead of re-dispatching.
+	for _, n := range g.Nodes {
+		if !n.Done {
+			continue
+		}
+		v := idx.Nodes[n.ID]
+		if v.Status == Done && !k.hasArtifacts(n) {
+			v.Status = Pending
+			idx.Nodes[n.ID] = v
 		}
 	}
 	if err = k.Save(idx); err != nil {

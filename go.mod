@@ -1,3 +1,3 @@
-module github.com/chuck/dev-loop
+module github.com/isiomaC/dev-loop
 
 go 1.22

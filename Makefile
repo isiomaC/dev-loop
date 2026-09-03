@@ -3,7 +3,7 @@
 build:
 	GOCACHE=$${TMPDIR:-/tmp}/dev-loop-go-cache go build -trimpath -o bin/dev-loop-graph-go ./cmd/dev-loop-graph
 
-test:
+test: build
 	GOCACHE=$${TMPDIR:-/tmp}/dev-loop-go-cache go test ./...
 	bash tests/integration.sh
 

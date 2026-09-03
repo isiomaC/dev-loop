@@ -157,6 +157,65 @@ func TestKBResumeRecoversRunningAndRejectsDifferentPlan(t *testing.T) {
 	}
 }
 
+func TestKBResumeKeepsIntegrating(t *testing.T) {
+	d := t.TempDir()
+	kb := NewKB(d)
+	g := &Graph{Nodes: []*Node{{ID: "a"}}}
+	if err := kb.InitPlan(g, "h", "p.md"); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := kb.Load()
+	v := idx.Nodes["a"]
+	v.Status = Integrating
+	idx.Nodes["a"] = v
+	_ = kb.Save(idx)
+	idx, err := kb.Resume(g, "h", "p.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Nodes["a"].Status != Integrating {
+		t.Fatalf("integrating status must survive resume: %#v", idx.Nodes["a"])
+	}
+}
+
+func TestInitPlanCheckedNodeWithoutArtifactsIsPending(t *testing.T) {
+	d := t.TempDir()
+	kb := NewKB(d)
+	g := &Graph{Nodes: []*Node{{ID: "a", Done: true, Writes: []string{"a.out"}}, {ID: "b", Done: true}}}
+	if err := kb.InitPlan(g, "h", "p.md"); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := kb.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Nodes["a"].Status != Pending {
+		t.Fatalf("checked node with no kb artifacts must be pending, got %s", idx.Nodes["a"].Status)
+	}
+	if idx.Nodes["b"].Status != Done {
+		t.Fatalf("checked node without declared writes is satisfied, got %s", idx.Nodes["b"].Status)
+	}
+}
+
+func TestInitPlanCheckedNodeWithArtifactsStaysDone(t *testing.T) {
+	d := t.TempDir()
+	kb := NewKB(d)
+	if err := os.MkdirAll(d, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(KeyPath(d, "a.out"), []byte(`{"node_id":"a"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g := &Graph{Nodes: []*Node{{ID: "a", Done: true, Writes: []string{"a.out"}}}}
+	if err := kb.InitPlan(g, "h", "p.md"); err != nil {
+		t.Fatal(err)
+	}
+	idx, _ := kb.Load()
+	if idx.Nodes["a"].Status != Done {
+		t.Fatalf("checked node with artifacts must stay done, got %s", idx.Nodes["a"].Status)
+	}
+}
+
 func TestKnowledgeConcurrentBatchesRemainValid(t *testing.T) {
 	d := t.TempDir()
 	kg := NewKnowledge(filepath.Join(d, "kg"), d)
