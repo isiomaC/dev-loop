@@ -16,6 +16,7 @@ the state file, and the gate. All intelligence is delegated to whatever
 - [Prerequisites](#prerequisites)
 - [Install](#install)
 - [Full workflow](#full-workflow)
+- [Graph mode](#graph-mode)
 - [Commands](#commands)
   - [`init`](#dev-loop-init)
   - [`setup`](#dev-loop-setup)
@@ -25,6 +26,8 @@ the state file, and the gate. All intelligence is delegated to whatever
   - [`run`](#dev-loop-run)
   - [`orchestrate`](#dev-loop-orchestrate)
   - [`status`](#dev-loop-status)
+  - [`graph`](#dev-loop-graph)
+  - [`kg`](#dev-loop-kg)
 - [gate.sh — the objective gate](#gatesh--the-objective-gate)
 - [Plan file format](#plan-file-format)
 - [Configuring coding agents](#configuring-coding-agents)
@@ -67,10 +70,45 @@ echo $?                                  # should be 0
 
 ## Install
 
+Clone the repository, then either run the script in place or put its `bin/`
+directory on your `PATH`.
+
 ```bash
-echo 'export PATH="$HOME/dev-loop/bin:$PATH"' >> ~/.zshrc
+git clone https://github.com/isiomaC/dev-loop.git
+cd dev-loop
+
+# Use immediately from this checkout
+./bin/dev-loop
+
+# Or make `dev-loop` available in future zsh shells
+echo "export PATH=\"$(pwd)/bin:\$PATH\"" >> ~/.zshrc
 source ~/.zshrc
 dev-loop          # verify: prints usage
+```
+
+The core loop is Bash. Graph mode additionally needs the engine you select:
+
+| Engine | Requirement | Build/install behavior |
+|---|---|---|
+| `python` (default) | Python 3.10+; no third-party packages | Runs the bundled standard-library implementation. |
+| `go` | Go toolchain (see `go.mod`) | Builds `bin/dev-loop-graph-go` automatically on first use, or run `make build`. |
+
+Confirm the tools that apply to your chosen engine before starting a paid agent
+run:
+
+```bash
+dev-loop
+python3 --version                    # Python engine
+go version && make build             # Go engine
+```
+
+`dev-loop` is intentionally not a packaged global installer yet: keeping the
+checkout makes its templates and graph engines travel together. To update, pull
+the repository and rebuild the Go binary if the graph code changed.
+
+```bash
+git pull --ff-only
+make build                           # needed only when using the Go engine
 ```
 
 ## Full workflow
@@ -115,6 +153,117 @@ dev-loop orchestrate . docs/build-plan.md
 git checkout devloop/<timestamp>
 dev-loop orchestrate . --continue    # stays on current branch, picks up at first unchecked item
 ```
+
+---
+
+## Graph mode
+
+Graph mode is for plans whose tasks have real dependencies, rather than a
+single linear order. A graph node runs only after every node in `Depends` has
+passed. Nodes with no unresolved dependencies may run concurrently; a shared
+`Locks` value serializes nodes that would otherwise touch the same resource.
+
+Each node gets its own isolated worktree. Its agent changes are admitted only
+after the project gate passes and `CHECKER_CMD` returns `Status: PASS`. The
+approved patch is then integrated and committed on a new `devloop/graph-*`
+branch. This retains the normal dev-loop safety model while allowing unrelated
+work to progress in parallel.
+
+`Reads` and `Writes` are the run-scoped hand-off mechanism. A downstream node
+may `Reads` only keys written by its direct dependencies; dev-loop stores those
+summaries under `.devloop/kb/` and includes them in that node's prompt. This
+keeps a node's context limited to declared upstream results instead of the
+output of every task in the run.
+
+### Quick start
+
+From a Git repository you want to change:
+
+```bash
+dev-loop init .
+dev-loop setup . --agent claude --checker claude
+
+# Ask the architect to create a dependency graph from the project docs.
+dev-loop graph plan . "Add an authenticated settings page"
+
+# Review .devloop/GRAPH.md, then execute it.
+dev-loop graph --engine python .
+# or
+dev-loop graph --engine go .
+
+dev-loop status .
+```
+
+The command-line `--engine` choice wins over `GRAPH_ENGINE` in
+`.devloop/config.sh`; omit it to use `GRAPH_ENGINE`, or the default (`python`).
+Both engines use the same `GRAPH.md`, agent configuration, gate, review
+contract, and `.devloop/knowledge` format. Use one engine consistently for a
+given run. If a run stops, first check out the branch it created, then resume:
+
+```bash
+git checkout devloop/graph-<run-id>
+dev-loop graph --engine python . --continue
+```
+
+`--continue` is deliberately restricted to a `devloop/*` branch. It resumes
+saved node state rather than re-running already approved work.
+
+### Writing a graph
+
+`dev-loop init` creates `.devloop/GRAPH.md`. You can generate it with
+`dev-loop graph plan . "your task"`, then edit it before execution. A node ID,
+agent, and real dependency edges are required; `Scope` and `Verify` tell the
+agent and reviewer what success means.
+
+```markdown
+# Project Graph
+
+## Nodes
+
+- [ ] audit_routes
+  **Agent:** tester
+  **Scope:** List API routes and their authentication and validation status
+  **Depends:** []
+  **Writes:** [routes.audit]
+  **Locks:** []
+  **Verify:**
+  - output describes every route
+
+- [ ] document_findings
+  **Agent:** documenter
+  **Scope:** Write the route audit to docs/audit-report.md
+  **Depends:** [audit_routes]
+  **Reads:** [routes.audit]
+  **Writes:** [audit.report]
+  **Locks:** [docs/audit-report.md]
+  **Verify:**
+  - docs/audit-report.md exists
+```
+
+Use `Depends` for actual prerequisite work, not merely a preferred ordering.
+Use `Locks` for a file, migration, or other resource that cannot safely be
+changed concurrently. `GRAPH_BATCH_SIZE` bounds synthetic fan-in summaries and
+`GRAPH_MAX_CONCURRENT` limits simultaneous ready nodes; both belong in
+`.devloop/config.sh`.
+
+### Knowledge graph
+
+After a node is approved, dev-loop can extract durable facts and relations into
+the append-only knowledge graph at `.devloop/knowledge/entities.jsonl` and
+`.devloop/knowledge/relations.jsonl`. Relevant current facts are supplied to
+later graph nodes. File facts are ignored once their recorded content hash no
+longer matches the file, preventing stale context from being reused.
+
+```bash
+dev-loop kg --engine python show .
+dev-loop kg --engine python query routes/auth.py --depth 2 .
+dev-loop kg --engine go compact .
+```
+
+`compact` creates a folded snapshot under `.devloop/knowledge/compacted/`; it
+does not delete the JSONL audit trail. Set `AGENT_CMD_EXTRACTOR` to choose the
+agent used for extraction and `EXTRACTOR_MODE=separate` (default) or `inline`.
+The extractor must return JSON with `entities` and `relations` arrays.
 
 ---
 
@@ -468,6 +617,22 @@ CHECKER_CMD="claude -p --model opus"
 | `MAX_ITERS` | both | 40 (run), 50 (orch) |
 | `MAX_MINUTES` | both | 120 (run), 180 (orch) |
 | `PER_TASK_MAX_RETRIES` | both | 4 |
+
+### Graph configuration
+
+Add these optional settings to `.devloop/config.sh` when using graph mode:
+
+```bash
+GRAPH_ENGINE=python                 # `python` (default) or `go`
+GRAPH_BATCH_SIZE=30                 # maximum inputs to one fan-in summary
+GRAPH_MAX_CONCURRENT=0              # 0 means no explicit concurrency cap
+GRAPH_KB_INCLUDE_KNOWLEDGE=true     # include valid durable facts in prompts
+EXTRACTOR_MODE=separate             # `separate` or `inline`
+AGENT_CMD_EXTRACTOR="claude -p"     # used for separate knowledge extraction
+```
+
+The existing `MAX_ITERS`, `MAX_MINUTES`, `PER_TASK_MAX_RETRIES`, `AGENT_CMD`,
+and `CHECKER_CMD` limits apply to graph runs too.
 
 ---
 
