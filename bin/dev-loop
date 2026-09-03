@@ -47,6 +47,9 @@ Usage:
   dev-loop kg <show|query|compact> [target-dir] Persistent knowledge graph tools
   dev-loop status [target-dir]                 Show task progress and recent state
 
+Graph commands accept --engine go|python to select the execution engine
+(default: python, or GRAPH_ENGINE in config.sh).
+
 The optional plan.md replaces .devloop/SPEC.md or .devloop/CHECKLIST.md.
 The plan file can include a ## Commands section to specify agent commands:
   ## Commands
@@ -944,10 +947,10 @@ cmd_verify() {
 cmd_status() {
   local target="${1:-.}"
   require_devloop_dir "$target"
-  if [ -f "$target/.devloop/kb/index.json" ]; then
-    exec_graph_core status "$target"
-    return
-  fi
+  case "$(graph_engine "$target")" in
+    go)     if [ -f "$target/.devloop/kb/index.json" ]; then exec_graph_go status "$target"; fi ;;
+    python) if [ -f "$target/.devloop/GRAPH.md" ]; then exec_graph_python status "$target"; fi ;;
+  esac
   local file total done_n esc_n
   if [ -f "$target/.devloop/CHECKLIST.md" ]; then
     file="$target/.devloop/CHECKLIST.md"
@@ -963,17 +966,41 @@ cmd_status() {
   tail -n 40 "$target/.devloop/STATE.md"
 }
 
-exec_graph_core() {
+# Resolve the graph execution engine: --engine flag wins, then GRAPH_ENGINE
+# from the target's config.sh, defaulting to python.
+graph_engine() {
+  local target="${1:-.}" engine=""
+  for arg in "$@"; do
+    case "$arg" in
+      --engine=*) engine="${arg#*=}"; break ;;
+    esac
+  done
+  if [ -z "$engine" ] && [ -f "$target/.devloop/config.sh" ]; then
+    engine=$(sed -n "s/^[[:space:]]*GRAPH_ENGINE=['\"]*\([A-Za-z]*\)['\"]*.*/\1/p" "$target/.devloop/config.sh" | head -1)
+  fi
+  printf '%s' "${engine:-python}"
+}
+
+exec_graph_go() {
   local core="$SCRIPT_DIR/dev-loop-graph-go"
   if [ ! -x "$core" ]; then
     echo "Building Go graph core..." >&2
-    GOCACHE="${TMPDIR:-/tmp}/dev-loop-go-cache" go build -o "$core" "$SCRIPT_DIR/../cmd/dev-loop-graph" || {
+    (cd "$SCRIPT_DIR/.." && GOCACHE="${TMPDIR:-/tmp}/dev-loop-go-cache" go build -trimpath -o "$core" ./cmd/dev-loop-graph) || {
       echo "ERROR: Go graph core is not built and 'go build' failed." >&2
       echo "Run 'make build' from the dev-loop repository." >&2
       exit 1
     }
   fi
-  "$core" "$@"
+  exec "$core" "$@"
+}
+
+exec_graph_python() {
+  local py="$SCRIPT_DIR/../lib/dev_loop_graph.py"
+  if [ ! -f "$py" ]; then
+    echo "ERROR: Python graph core not found: $py" >&2
+    exit 1
+  fi
+  exec python3 "$py" "$@"
 }
 
 # ── conventional commit type ──────────────────────────────────────────────────
@@ -1818,14 +1845,50 @@ main() {
     orchestrate)  cmd_orchestrate "${1:-.}" "${2:-}" ;;
     orch)         cmd_orchestrate "${1:-.}" "${2:-}" ;;
     graph)
-      if [ "${1:-}" = "plan" ]; then exec_graph_core graph "${2:-.}" plan
-      else exec_graph_core graph "${1:-.}" "${@:2}"
-      fi ;;
+      # dev-loop graph [--engine go|python] [plan] [target] [plan.md] [--continue]
+      local engine="" graph_args=() graph_target="."
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --engine)   engine="${2:-}"; shift 2 ;;
+          --engine=*) engine="${1#*=}"; shift ;;
+          *)          graph_args+=("$1"); shift ;;
+        esac
+      done
+      set -- "${graph_args[@]}"
+      graph_target="${1:-.}"; [ "${1:-}" = plan ] && graph_target="${2:-.}"
+      [ -n "$engine" ] || engine=$(graph_engine "$graph_target")
+      case "$engine" in
+        go)
+          if [ "${1:-}" = plan ]; then exec_graph_go graph "${2:-.}" plan "${@:3}"
+          else exec_graph_go graph "${1:-.}" "${@:2}"
+          fi ;;
+        python)
+          if [ "${1:-}" = plan ]; then shift; exec_graph_python plan "${1:-.}" "${@:2}"
+          else exec_graph_python run "$@"
+          fi ;;
+        *) echo "ERROR: unknown graph engine '$engine' — use 'go' or 'python' (default: python, override via GRAPH_ENGINE in config.sh)" >&2; exit 1 ;;
+      esac ;;
     kg)
-      local kg_sub="${1:-}" kg_target="${2:-.}"
-      if [ "$kg_sub" = "query" ]; then exec_graph_core kg "${3:-.}" query "${2:-}" "${@:4}"
-      else exec_graph_core kg "$kg_target" "$kg_sub" "${@:3}"
-      fi ;;
+      # dev-loop kg [--engine go|python] <show|query|compact> ...
+      local engine="" kg_args=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --engine)   engine="${2:-}"; shift 2 ;;
+          --engine=*) engine="${1#*=}"; shift ;;
+          *)          kg_args+=("$1"); shift ;;
+        esac
+      done
+      set -- "${kg_args[@]}"
+      [ -n "$engine" ] || engine=$(graph_engine ".")
+      case "$engine" in
+        go)
+          local kg_sub="${1:-}" kg_target="${2:-.}"
+          if [ "$kg_sub" = query ]; then exec_graph_go kg "${3:-.}" query "${2:-}" "${@:4}"
+          else exec_graph_go kg "$kg_target" "$kg_sub" "${@:3}"
+          fi ;;
+        python) exec_graph_python kg "$@" ;;
+        *) echo "ERROR: unknown graph engine '$engine' — use 'go' or 'python'" >&2; exit 1 ;;
+      esac ;;
     status)       cmd_status "${1:-.}" ;;
     *)            usage; exit 1 ;;
   esac

@@ -46,3 +46,4 @@
 # GRAPH_MAX_CONCURRENT=0
 # GRAPH_KB_INCLUDE_KNOWLEDGE=true
 # EXTRACTOR_MODE=separate
+# GRAPH_ENGINE=python   # graph execution engine: 'python' (default) or 'go'

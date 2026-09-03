@@ -100,6 +100,11 @@ func loadConfig(root string, cmds map[string]string) config {
 	if v := c.Commands["EXTRACTOR_MODE"]; v != "" {
 		c.Extractor = v
 	}
+	// Accept the EXTRACTOR_CMD key used by the other graph engines as an
+	// alias for AGENT_CMD_EXTRACTOR so one config.sh works across engines.
+	if c.Commands["AGENT_CMD_EXTRACTOR"] == "" && c.Commands["EXTRACTOR_CMD"] != "" {
+		c.Commands["AGENT_CMD_EXTRACTOR"] = c.Commands["EXTRACTOR_CMD"]
+	}
 	return c
 }
 
