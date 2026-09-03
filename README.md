@@ -26,8 +26,6 @@ the state file, and the gate. All intelligence is delegated to whatever
   - [`run`](#dev-loop-run)
   - [`orchestrate`](#dev-loop-orchestrate)
   - [`status`](#dev-loop-status)
-  - [`graph`](#dev-loop-graph)
-  - [`kg`](#dev-loop-kg)
 - [gate.sh — the objective gate](#gatesh--the-objective-gate)
 - [Plan file format](#plan-file-format)
 - [Configuring coding agents](#configuring-coding-agents)

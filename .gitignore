@@ -1,2 +1,5 @@
 .worktrees/
 docs/internal/
+bin/dev-loop-graph-go
+__pycache__/
+*.py[cod]
