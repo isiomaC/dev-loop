@@ -1,0 +1,7 @@
+{
+  "id": "durations",
+  "title": "Duration parser",
+  "module": "durations",
+  "function": "parse_duration",
+  "task": "Implement parse_duration(text) in durations.py as described above"
+}

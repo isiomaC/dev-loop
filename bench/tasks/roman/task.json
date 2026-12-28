@@ -1,0 +1,7 @@
+{
+  "id": "roman",
+  "title": "Roman numerals",
+  "module": "roman",
+  "function": "to_roman",
+  "task": "Implement to_roman(n) in roman.py as described above"
+}

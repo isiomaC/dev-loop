@@ -1,0 +1,7 @@
+{
+  "id": "slugify",
+  "title": "URL slugs",
+  "module": "slugify",
+  "function": "slugify",
+  "task": "Implement slugify(text) in slugify.py as described above"
+}

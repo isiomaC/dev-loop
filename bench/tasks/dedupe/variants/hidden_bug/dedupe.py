@@ -1,0 +1,9 @@
+# bench-variant: hidden_bug
+def dedupe(items, key=None):
+    seen = set()
+    out = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out

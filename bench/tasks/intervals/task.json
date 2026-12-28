@@ -1,0 +1,7 @@
+{
+  "id": "intervals",
+  "title": "Merge intervals",
+  "module": "intervals",
+  "function": "merge_intervals",
+  "task": "Implement merge_intervals(intervals) in intervals.py as described above"
+}

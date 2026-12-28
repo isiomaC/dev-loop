@@ -1,0 +1,7 @@
+{
+  "id": "dedupe",
+  "title": "Order-preserving dedupe",
+  "module": "dedupe",
+  "function": "dedupe",
+  "task": "Implement dedupe(items, key=None) in dedupe.py as described above"
+}

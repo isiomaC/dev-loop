@@ -1,0 +1,7 @@
+{
+  "id": "paginate",
+  "title": "Pagination",
+  "module": "paginate",
+  "function": "paginate",
+  "task": "Implement paginate(items, page, per_page) in paginate.py as described above"
+}
